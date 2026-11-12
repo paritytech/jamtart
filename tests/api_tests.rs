@@ -2,6 +2,7 @@ mod common;
 
 use axum::http::StatusCode;
 use axum_test::TestServer;
+use common::{MICROS_PER_MILLI, SLOT_MICROS};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,9 +11,6 @@ use tart_backend::events::Event;
 use tart_backend::feature_flags::FeatureFlags;
 use tart_backend::metrics_tracker::{self, MetricsTracker};
 use tart_backend::{EventStore, TelemetryServer};
-
-const SLOT_MICROS: u64 = 6_000_000;
-const MICROS_PER_MILLI: u64 = 1_000;
 
 async fn setup_test_api() -> (TestServer, Arc<TelemetryServer>, u16, Arc<MetricsTracker>) {
     let database_url = common::test_database_url();

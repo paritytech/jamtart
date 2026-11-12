@@ -3,6 +3,7 @@ mod common;
 use axum::http::StatusCode;
 use axum_test::TestServer;
 use common::{connect_test_node, send_events, TestNode};
+use common::{MICROS_PER_MILLI, SLOT_MICROS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -70,11 +71,13 @@ fn time_range_params() -> String {
     )
 }
 
-const SLOT_MICROS: u64 = 6_000_000;
-const MICROS_PER_MILLI: u64 = 1_000;
 const ROTATION_SLOTS: u64 = 10;
 const STAGE_MICROS: u64 = 100 * MICROS_PER_MILLI;
 const BUILDER: [u8; 32] = [0x50; 32];
+
+fn millis(count: u64) -> u64 {
+    count * MICROS_PER_MILLI
+}
 
 async fn get_json(server: &TestServer, path: &str) -> Value {
     let response = server.get(path).await;
@@ -1035,7 +1038,6 @@ async fn test_grafana_blocks_convergence_multi_node() {
     let (server, telemetry, port, _store) = setup_test_api().await;
     let slot = slot_at(rotation_start(1)) + 1;
     let hash = common::block_hash(slot);
-    let millis = |count: u64| count * MICROS_PER_MILLI;
     let authored_at = u64::from(slot) * SLOT_MICROS + millis(900);
 
     let mut author = connect_test_node(port, 1, &telemetry).await;
@@ -3187,7 +3189,6 @@ async fn distribute_one_guarantee(port: u16, telemetry: &Arc<TelemetryServer>) -
     )
     .await;
     let built_at = stage_at(submitted_at, Stage::GuaranteeBuilt);
-    let millis = |count: u64| count * MICROS_PER_MILLI;
     let built_id = send_events(
         &mut guarantor,
         &[common::guarantee_built_event_with_hash(
@@ -3482,7 +3483,6 @@ async fn test_grafana_blocks_summary() {
     let mut node = connect_test_node(port, 1, &telemetry).await;
     let slot = slot_at(rotation_start(1)) + 2;
     let slot_start = u64::from(slot) * SLOT_MICROS;
-    let millis = |count: u64| count * MICROS_PER_MILLI;
     let authoring_id = send_events(
         &mut node,
         &[common::authoring_event(slot_start + millis(100), slot)],

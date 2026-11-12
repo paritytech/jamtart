@@ -1,5 +1,6 @@
 mod common;
 
+use common::{MICROS_PER_MILLI, SLOT_MICROS};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::sync::Arc;
@@ -12,9 +13,6 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-const SLOT_MICROS: u64 = 6_000_000;
-const MICROS_PER_MILLI: u64 = 1_000;
 
 /// Read the next text frame as JSON.
 async fn next_json(ws: &mut WsStream) -> Value {

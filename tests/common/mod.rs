@@ -14,6 +14,10 @@ pub mod mock_jam_rpc;
 /// num_guarantees with exactly this many elements to match the decoder.
 #[allow(dead_code)]
 pub const TEST_CORE_COUNT: usize = 16;
+#[allow(dead_code)]
+pub const SLOT_MICROS: u64 = 6_000_000;
+#[allow(dead_code)]
+pub const MICROS_PER_MILLI: u64 = 1_000;
 
 /// Returns a "now" timestamp in JCE-relative microseconds.
 /// Use this in test events so they fall within time-bounded query windows.
