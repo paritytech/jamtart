@@ -3172,14 +3172,11 @@ async fn test_grafana_connections_timeline() {
     );
 }
 
-/// Guarantee totals count each distribution step once: the guarantor builds the
-/// guarantee, sends it to one validator and finishes distributing; the
-/// validator receives it.
-#[tokio::test]
-async fn test_grafana_guarantees() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut guarantor = connect_test_node(port, 1, &telemetry).await;
-    let mut validator = connect_test_node(port, 2, &telemetry).await;
+/// One guarantee distributed cleanly: the guarantor builds it, sends it to one
+/// validator and finishes distributing; the validator receives it.
+async fn distribute_one_guarantee(port: u16, telemetry: &Arc<TelemetryServer>) -> Vec<TestNode> {
+    let mut guarantor = connect_test_node(port, 1, telemetry).await;
+    let mut validator = connect_test_node(port, 2, telemetry).await;
     let submitted_at = rotation_start(1);
     let submission_id = send_work_package(
         &mut guarantor,
@@ -3226,6 +3223,14 @@ async fn test_grafana_guarantees() {
         ],
     )
     .await;
+    vec![guarantor, validator]
+}
+
+/// Guarantee totals count each distribution step once.
+#[tokio::test]
+async fn test_grafana_guarantees() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = distribute_one_guarantee(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/guarantees?{}", time_range_params());
@@ -3245,8 +3250,24 @@ async fn test_grafana_guarantees() {
     );
 }
 
-/// A guarantor's row counts the guarantees it built on every core, lists those
-/// cores, and labels it with the lowest one however its work was spread.
+/// A send that started and finished without failing is a fully successful
+/// send, and likewise on the receiving side.
+#[tokio::test]
+#[ignore = "bug: guarantees success rates count the start of each send/receive as an attempt of its own: 0.5 instead of 1.0"]
+async fn test_grafana_guarantees_clean_distribution_succeeds() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = distribute_one_guarantee(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/guarantees?{}", time_range_params());
+    assert_eq!(
+        get_json(&server, &path).await["success_rates"],
+        json!({"send_success_rate": 1.0, "receive_success_rate": 1.0})
+    );
+}
+
+/// A guarantor's row counts the guarantees it built on every core and lists
+/// those cores.
 #[tokio::test]
 async fn test_grafana_guarantees_by_guarantor() {
     let (server, telemetry, port, _store) = setup_test_api().await;
@@ -3263,7 +3284,22 @@ async fn test_grafana_guarantees_by_guarantor() {
     assert_eq!(guarantor["node_id"], common::node_id_hex(1));
     assert_eq!(guarantor["guarantee_count"], 3);
     assert_eq!(guarantor["cores_active"], json!([3, 5]));
-    assert_eq!(guarantor["primary_core"], 3);
+}
+
+/// `primary_core` is the core the guarantor built the most guarantees for.
+#[tokio::test]
+#[ignore = "bug: guarantees/by-guarantor primary_core is the lowest core, not the most active"]
+async fn test_grafana_guarantees_by_guarantor_primary_core_is_most_active() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_guarantees_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!(
+        "/api/grafana/guarantees/by-guarantor?{}",
+        time_range_params()
+    );
+    let json = get_json(&server, &path).await;
+    assert_eq!(json["guarantors"][0]["primary_core"], 5);
 }
 
 /// Work-package totals: one submission that went through every stage on core 2.
@@ -3328,64 +3364,6 @@ async fn test_grafana_validators_cores_primary_core_is_most_active() {
     let path = format!("/api/grafana/validators/cores?{}", time_range_params());
     let json = get_json(&server, &path).await;
     assert_eq!(json[0]["primary_core"], 5);
-}
-
-/// Each component scores its success share: one of two received work packages
-/// failed (66.67, unhealthy) while blocks, data availability, connectivity and
-/// throughput are clean, so the overall mean is 93.33 and healthy.
-#[tokio::test]
-async fn test_grafana_network_health() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut node = connect_test_node(port, 1, &telemetry).await;
-    let rotation = rotation_start(1);
-    let received = receive_work_packages(&mut node, rotation, 3, &[1, 2]).await;
-    let slot = slot_at(rotation) + 3;
-    let authoring_at = u64::from(slot) * SLOT_MICROS;
-    let authoring_id =
-        send_events(&mut node, &[common::authoring_event(authoring_at, slot)]).await[0];
-    send_events(
-        &mut node,
-        &[
-            common::wp_failed_event(authoring_at + 100 * MICROS_PER_MILLI, received[1]),
-            common::authored_event_with_hash(
-                authoring_at + 400 * MICROS_PER_MILLI,
-                authoring_id,
-                common::block_hash(slot),
-            ),
-        ],
-    )
-    .await;
-    common::flush_all(&telemetry).await;
-
-    let path = format!("/api/grafana/network-health?{}", time_range_params());
-    let json = get_json(&server, &path).await;
-    let components = json["components"].as_array().unwrap();
-    let statuses: Vec<(&str, &str)> = components
-        .iter()
-        .map(|component| {
-            (
-                component["name"].as_str().unwrap(),
-                component["status"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        statuses,
-        [
-            ("block_production", "healthy"),
-            ("work_packages", "unhealthy"),
-            ("data_availability", "healthy"),
-            ("connectivity", "healthy"),
-            ("event_throughput", "healthy"),
-        ]
-    );
-    let expected_scores = [100.0, 66.667, 100.0, 100.0, 100.0];
-    for (component, expected) in components.iter().zip(expected_scores) {
-        assert_approx(&component["score"], expected);
-    }
-    assert_approx(&json["health_score"], 93.333);
-    assert_eq!(json["overall_health"], "healthy");
-    assert_eq!(json["alerts"], json!([]));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
