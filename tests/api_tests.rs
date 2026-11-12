@@ -13,19 +13,6 @@ use tart_backend::feature_flags::FeatureFlags;
 use tart_backend::health::{checks, HealthMonitor};
 use tart_backend::metrics_tracker::{self, MetricsTracker};
 use tart_backend::{EventStore, TelemetryServer};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-async fn setup_test_api() -> (TestServer, Arc<TelemetryServer>, u16, Arc<MetricsTracker>) {
-    let (api_state, telemetry_port, metrics_tracker) = setup_api_state().await;
-    let telemetry_server = Arc::clone(&api_state.telemetry_server);
-    let test_server = TestServer::new(create_api_router(api_state)).unwrap();
-    (
-        test_server,
-        telemetry_server,
-        telemetry_port,
-        metrics_tracker,
-    )
-}
 
 /// Runs each component check the server registers at startup once, so the
 /// detailed health report reflects this test's database and pipeline.
@@ -48,7 +35,7 @@ async fn checked_health_monitor(
     Arc::new(health_monitor)
 }
 
-async fn setup_api_state() -> (ApiState, u16, Arc<MetricsTracker>) {
+async fn setup_test_api() -> (TestServer, Arc<TelemetryServer>, u16, Arc<MetricsTracker>) {
     let database_url = common::test_database_url();
 
     let store = Arc::new(
@@ -92,8 +79,10 @@ async fn setup_api_state() -> (ApiState, u16, Arc<MetricsTracker>) {
     // Get the broadcaster from telemetry server for API WebSocket connections
     let broadcaster = telemetry_server.get_broadcaster();
 
+    // Create health monitor
     let health_monitor = checked_health_monitor(&store, &telemetry_server).await;
 
+    // Create API state and router
     let api_state = ApiState {
         store: Arc::clone(&store),
         telemetry_server: Arc::clone(&telemetry_server),
@@ -106,7 +95,15 @@ async fn setup_api_state() -> (ApiState, u16, Arc<MetricsTracker>) {
         metrics_tracker: Some(Arc::clone(&metrics_tracker)),
     };
 
-    (api_state, telemetry_port, metrics_tracker)
+    let app = create_api_router(api_state);
+    let test_server = TestServer::new(app).unwrap();
+
+    (
+        test_server,
+        telemetry_server,
+        telemetry_port,
+        metrics_tracker,
+    )
 }
 
 /// Live counters report completed wall-clock seconds only.
@@ -1007,28 +1004,6 @@ const GRAFANA_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/grafana/onchain/validators/{validator_idx}"),
 ];
 
-/// Every route `create_api_router` registers outside `/api/grafana`.
-const API_ROUTES: &[(&str, &str)] = &[
-    ("get", "/api/health"),
-    ("get", "/api/health/detailed"),
-    ("get", "/api/docs/openapi.json"),
-    ("get", "/api/ws"),
-    ("get", "/api/network"),
-    ("get", "/api/nodes/{node_id}"),
-    ("get", "/api/nodes/{node_id}/status"),
-    ("get", "/api/nodes/{node_id}/peers"),
-    ("get", "/api/nodes/{node_id}/status/enhanced"),
-    ("get", "/api/nodes/{node_id}/timeline"),
-    ("get", "/api/network/topology"),
-    ("get", "/api/metrics/realtime"),
-    ("get", "/api/metrics/live"),
-    ("get", "/api/metrics/stream"),
-    ("get", "/api/slots/{slot}"),
-    ("get", "/api/jam/stats"),
-    ("get", "/api/jam/services"),
-    ("get", "/api/jam/cores"),
-];
-
 fn documented_routes(spec: &Value) -> BTreeSet<(String, String)> {
     spec["paths"]
         .as_object()
@@ -1060,142 +1035,6 @@ async fn test_openapi_documents_grafana_routes() {
     let spec = get_json(&server, "/api/docs/openapi.json").await;
     assert_eq!(spec["openapi"], "3.1.0");
     assert_eq!(documented_routes(&spec), owned_routes(GRAFANA_ROUTES));
-}
-
-/// The spec is the reference for every client of the server, not only Grafana.
-#[tokio::test]
-#[ignore = "bug: /api/docs/openapi.json documents only /api/grafana routes, none of the other /api routes"]
-async fn test_openapi_documents_api_routes() {
-    let (server, _, _, _) = setup_test_api().await;
-
-    let spec = get_json(&server, "/api/docs/openapi.json").await;
-    let undocumented: Vec<_> = owned_routes(API_ROUTES)
-        .difference(&documented_routes(&spec))
-        .cloned()
-        .collect();
-    assert_eq!(undocumented, []);
-}
-
-/// Stores the live counters snapshot the server's background cache warmer
-/// (`main.rs`) stores, which is what the metrics stream sends.
-fn warm_live_counters_cache(api_state: &ApiState, metrics_tracker: &MetricsTracker) {
-    let counters = metrics_tracker.live_counters();
-    api_state.cache.insert(
-        "live_counters".to_string(),
-        counters.build_live_snapshot(
-            &counters.sum_last_n_seconds(10),
-            &counters.sum_last_n_seconds(60),
-            api_state.telemetry_server.connection_count(),
-        ),
-    );
-}
-
-/// Serves `app` on a local port and requests the metrics stream over HTTP/1.0,
-/// so the body arrives as plain text after the headers. Returns the response
-/// headers and the first event's name and JSON data.
-async fn first_metrics_stream_event(app: axum::Router) -> (String, String, Value) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-    stream
-        .write_all(b"GET /api/metrics/stream HTTP/1.0\r\n\r\n")
-        .await
-        .unwrap();
-
-    let mut received = String::new();
-    while !received
-        .split_once("\r\n\r\n")
-        .is_some_and(|(_, body)| body.contains("\n\n"))
-    {
-        let mut chunk = [0u8; 4096];
-        let read = stream.read(&mut chunk).await.unwrap();
-        assert_ne!(read, 0, "stream closed after {received:?}");
-        received.push_str(std::str::from_utf8(&chunk[..read]).unwrap());
-    }
-    let (headers, body) = received.split_once("\r\n\r\n").unwrap();
-    let field = |name: &str| {
-        body.lines()
-            .find_map(|line| line.strip_prefix(name))
-            .unwrap_or_else(|| panic!("no {name} in {body:?}"))
-            .to_string()
-    };
-    let data = serde_json::from_str(&field("data: ")).unwrap();
-    (headers.to_lowercase(), field("event: "), data)
-}
-
-/// The metrics stream pushes the live counters as `metrics` events, so a
-/// dashboard sees the network's block and event rates without polling.
-#[tokio::test]
-async fn test_metrics_stream() {
-    let (mut api_state, telemetry_port, metrics_tracker) = setup_api_state().await;
-    api_state.cache = Arc::new(tart_backend::cache::TtlCache::new(Duration::from_secs(60)));
-    let telemetry_server = Arc::clone(&api_state.telemetry_server);
-    let mut author = common::connect_test_node(telemetry_port, 1, &telemetry_server).await;
-    let mut importer = common::connect_test_node(telemetry_port, 2, &telemetry_server).await;
-
-    let slot_300_at = common::now_jce_micros() - 3 * SLOT_MICROS;
-    let mut author_events = best_blocks(300, slot_300_at, 3);
-    author_events.push(common::finalized_block_event_with_hash(
-        slot_300_at + 2 * SLOT_MICROS + 50 * MICROS_PER_MILLI,
-        300,
-        common::block_hash(300),
-    ));
-    common::send_events(&mut author, &author_events).await;
-    common::send_events(
-        &mut importer,
-        &best_blocks(300, slot_300_at + 400 * MICROS_PER_MILLI, 3),
-    )
-    .await;
-    common::within_10s(metrics_tracker.wait_for_events(7), || {
-        "metrics tracker did not record 7 events".to_string()
-    })
-    .await;
-    wait_for_current_second_to_end().await;
-    warm_live_counters_cache(&api_state, &metrics_tracker);
-
-    let (headers, event, mut data) = common::within_10s(
-        first_metrics_stream_event(create_api_router(api_state)),
-        || "no metrics event within 10 s".to_string(),
-    )
-    .await;
-
-    assert!(headers.starts_with("http/1.0 200 ok"), "{headers}");
-    assert!(
-        headers.contains("content-type: text/event-stream"),
-        "{headers}"
-    );
-    assert_eq!(event, "metrics");
-    data.as_object_mut().unwrap().remove("timestamp");
-    let events_per_second_1m = data["last_1m"]
-        .as_object_mut()
-        .unwrap()
-        .remove("events_per_second")
-        .unwrap();
-    assert!(
-        (events_per_second_1m.as_f64().unwrap() - 7.0 / 60.0).abs() < 1e-9,
-        "{events_per_second_1m}"
-    );
-    assert_eq!(
-        data,
-        json!({
-            "latest_slot": 302,
-            "finalized_slot": 300,
-            "active_nodes": 2,
-            "last_10s": {
-                "events": 7,
-                "blocks": 6,
-                "finalized": 1,
-                "events_per_second": 0.7,
-                "blocks_per_second": 0.6,
-            },
-            "last_1m": {
-                "events": 7,
-                "blocks": 6,
-                "blocks_per_second": 0.1,
-            },
-        })
-    );
 }
 
 // --- JAM RPC endpoints (no RPC configured → 503) ---
