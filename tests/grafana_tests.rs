@@ -182,9 +182,23 @@ async fn send_work_package(
     hash: [u8; 32],
     last: Stage,
 ) -> u64 {
+    let stage_millis = [STAGE_MICROS / MICROS_PER_MILLI; 6];
+    send_paced_work_package(node, submitted_at, core, hash, last, stage_millis).await
+}
+
+/// Like `send_work_package`, but each stage, from reception to distribution,
+/// follows the previous one after its entry in `stage_millis`.
+async fn send_paced_work_package(
+    node: &mut TestNode,
+    submitted_at: u64,
+    core: u16,
+    hash: [u8; 32],
+    last: Stage,
+    stage_millis: [u64; 6],
+) -> u64 {
     let submission_id =
         send_events(node, &[common::wp_submission_event(submitted_at, BUILDER)]).await[0];
-    let at = |stage| stage_at(submitted_at, stage);
+    let at = |stage: Stage| submitted_at + millis(stage_millis[..=stage as usize].iter().sum());
     let built_at = at(Stage::GuaranteeBuilt);
     let pipeline = [
         (
@@ -5153,312 +5167,252 @@ async fn test_grafana_execution_metrics_filters() {
 // Group 15: Validator profiling
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Guarantor 1 on core 3 distributes two work packages in 300 and 500 ms from
+/// reception, averaging 30, 300, 30, 10 and 30 ms per stage; guarantor 2 on
+/// core 5 distributes one in 1200 ms: 100, 900, 60, 20 and 120 ms. Returns the
+/// nodes and the minute the work packages were received in.
+async fn send_profiled_work_packages(
+    port: u16,
+    telemetry: &Arc<TelemetryServer>,
+) -> (Vec<TestNode>, u64) {
+    let rotation = rotation_start(1);
+    let mut nodes = vec![
+        connect_test_node(port, 1, telemetry).await,
+        connect_test_node(port, 2, telemetry).await,
+    ];
+    for (node_id, submitted_at, core, hash_id, stage_millis) in [
+        (1, rotation, 3, 1, [10, 20, 200, 30, 10, 40]),
+        (1, rotation + SLOT_MICROS, 3, 2, [10, 40, 400, 30, 10, 20]),
+        (2, rotation, 5, 3, [10, 100, 900, 60, 20, 120]),
+    ] {
+        let node = &mut nodes[node_id - 1];
+        let hash = wp_hash(hash_id);
+        send_paced_work_package(
+            node,
+            submitted_at,
+            core,
+            hash,
+            Stage::Distributed,
+            stage_millis,
+        )
+        .await;
+    }
+    (nodes, rotation)
+}
+
+/// The `/validator-profiling` row of a node whose distributed work packages
+/// spent `stage_averages` ms on average authorizing, refining, building the
+/// report, building the guarantee and distributing it.
+fn profiling_row(
+    node_id: u8,
+    wp_count: i64,
+    failures: i64,
+    stage_averages: [f64; 5],
+    slowdown_factor: f64,
+) -> Value {
+    let [authorize, refine, report, guarantee, distribute] = stage_averages;
+    json!({
+        "node_id": common::node_id_hex(node_id),
+        "wp_count": wp_count,
+        "failures": failures,
+        "failure_rate": failures as f64 / wp_count as f64,
+        "avg_authorize_ms": authorize,
+        "avg_refine_ms": refine,
+        "avg_report_ms": report,
+        "avg_guarantee_ms": guarantee,
+        "avg_distribute_ms": distribute,
+        "avg_total_ms": stage_averages.iter().sum::<f64>(),
+        "slowdown_factor": slowdown_factor,
+    })
+}
+
+const FAST_STAGES: [f64; 5] = [30.0, 300.0, 30.0, 10.0, 30.0];
+const SLOW_STAGES: [f64; 5] = [100.0, 900.0, 60.0, 20.0, 120.0];
+
+/// Each guarantor's stage times are averaged over its work packages and its
+/// total compared with the network average of 800 ms, the mean of the node
+/// averages. Slowest come first unless `sort=asc`; `limit` cuts the list but
+/// not the network average; `core` keeps that core's work packages only.
 #[tokio::test]
 async fn test_grafana_validator_profiling_slow_vs_fast_node() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream_fast = connect_test_node(port, 1, &telemetry).await;
-    let mut stream_slow = connect_test_node(port, 2, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Send 3 WPs from each node with different timing profiles.
-    // Fast node: ~100ms between stages. Slow node: ~500ms between stages.
-    for i in 0u64..3 {
-        let sid_fast = 9000 + i * 2;
-        let sid_slow = 9001 + i * 2;
-        let base_fast = ts + i * 1_000_000;
-        let base_slow = ts + i * 5_000_000;
-
-        // Fast node — 100ms (100_000 µs) per stage
-        let fast_events = vec![
-            common::wp_received_event(base_fast, sid_fast, 3),
-            common::authorized_event(base_fast + 100_000, sid_fast),
-            common::refined_event(base_fast + 200_000, sid_fast),
-            common::work_report_built_event(base_fast + 300_000, sid_fast),
-            common::guarantee_built_event(base_fast + 400_000, sid_fast),
-            common::guarantees_distributed_event(base_fast + 500_000, sid_fast),
-        ];
-        send_events(&mut stream_fast, &fast_events).await;
-
-        // Slow node — 500ms (500_000 µs) per stage
-        let slow_events = vec![
-            common::wp_received_event(base_slow, sid_slow, 3),
-            common::authorized_event(base_slow + 500_000, sid_slow),
-            common::refined_event(base_slow + 1_000_000, sid_slow),
-            common::work_report_built_event(base_slow + 1_500_000, sid_slow),
-            common::guarantee_built_event(base_slow + 2_000_000, sid_slow),
-            common::guarantees_distributed_event(base_slow + 2_500_000, sid_slow),
-        ];
-        send_events(&mut stream_slow, &slow_events).await;
-    }
-
+    let _nodes = send_profiled_work_packages(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
-    let path = format!("/api/grafana/validator-profiling?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-
-    // Response is wrapped: { network_avg_total_ms, nodes: [...] }
-    let network_avg = json["network_avg_total_ms"]
-        .as_f64()
-        .expect("missing network_avg_total_ms");
-    let arr = json["nodes"].as_array().expect("nodes should be an array");
-    assert_eq!(arr.len(), 2, "expected 2 nodes");
-
-    // First entry should be the slow node (sorted by avg_total_ms DESC)
-    let slow = &arr[0];
-    let fast = &arr[1];
-
-    // Verify all fields are present
-    for entry in [slow, fast] {
-        assert!(entry.get("node_id").is_some(), "missing node_id");
-        assert!(entry.get("wp_count").is_some(), "missing wp_count");
-        assert!(entry.get("failures").is_some(), "missing failures");
-        assert!(entry.get("failure_rate").is_some(), "missing failure_rate");
-        assert!(
-            entry.get("avg_authorize_ms").is_some(),
-            "missing avg_authorize_ms"
-        );
-        assert!(
-            entry.get("avg_refine_ms").is_some(),
-            "missing avg_refine_ms"
-        );
-        assert!(
-            entry.get("avg_report_ms").is_some(),
-            "missing avg_report_ms"
-        );
-        assert!(
-            entry.get("avg_guarantee_ms").is_some(),
-            "missing avg_guarantee_ms"
-        );
-        assert!(
-            entry.get("avg_distribute_ms").is_some(),
-            "missing avg_distribute_ms"
-        );
-        assert!(entry.get("avg_total_ms").is_some(), "missing avg_total_ms");
-        assert!(
-            entry.get("slowdown_factor").is_some(),
-            "missing slowdown_factor"
-        );
-    }
-
-    // Both should have 3 WPs, 0 failures
-    assert_eq!(slow["wp_count"].as_i64().unwrap(), 3);
-    assert_eq!(fast["wp_count"].as_i64().unwrap(), 3);
-    assert_eq!(slow["failures"].as_i64().unwrap(), 0);
-    assert_eq!(fast["failures"].as_i64().unwrap(), 0);
-    assert_eq!(slow["failure_rate"].as_f64().unwrap(), 0.0);
-
-    // Slow node should have higher avg_total_ms
-    let slow_total = slow["avg_total_ms"].as_f64().unwrap();
-    let fast_total = fast["avg_total_ms"].as_f64().unwrap();
-    assert!(
-        slow_total > fast_total,
-        "slow node should have higher avg_total_ms: {} vs {}",
-        slow_total,
-        fast_total
-    );
-
-    // Network average should be between fast and slow
-    assert!(
-        network_avg > fast_total,
-        "network_avg should be > fast: {} vs {}",
-        network_avg,
-        fast_total
-    );
-    assert!(
-        network_avg < slow_total,
-        "network_avg should be < slow: {} vs {}",
-        network_avg,
-        slow_total
-    );
-
-    // Slow node slowdown_factor > 1.0, fast node < 1.0
-    let slow_factor = slow["slowdown_factor"].as_f64().unwrap();
-    let fast_factor = fast["slowdown_factor"].as_f64().unwrap();
-    assert!(
-        slow_factor > 1.0,
-        "slow node slowdown_factor should be > 1.0: {}",
-        slow_factor
-    );
-    assert!(
-        fast_factor < 1.0,
-        "fast node slowdown_factor should be < 1.0: {}",
-        fast_factor
-    );
-
-    // Test limit=1: should return only the slowest node, but network_avg reflects both
-    let path_limited = format!(
-        "/api/grafana/validator-profiling?{}&limit=1",
-        time_range_params()
-    );
-    let response_limited = server.get(&path_limited).await;
-    assert_eq!(response_limited.status_code(), StatusCode::OK);
-    let json_limited: Value = response_limited.json();
-    let limited_avg = json_limited["network_avg_total_ms"]
-        .as_f64()
-        .expect("missing network_avg_total_ms");
-    let limited_nodes = json_limited["nodes"]
-        .as_array()
-        .expect("nodes should be an array");
-    assert_eq!(limited_nodes.len(), 1, "limit=1 should return 1 node");
+    let fast = profiling_row(1, 2, 0, FAST_STAGES, 0.5);
+    let slow = profiling_row(2, 1, 0, SLOW_STAGES, 1.5);
+    let profiling = |params: &str| {
+        format!(
+            "/api/grafana/validator-profiling?{}{params}",
+            time_range_params()
+        )
+    };
     assert_eq!(
-        limited_avg, network_avg,
-        "network_avg should be the same regardless of limit"
+        get_json(&server, &profiling("")).await,
+        json!({ "network_avg_total_ms": 800.0, "nodes": [slow, fast] })
     );
-    // The one returned should be the slow node
-    assert!(
-        limited_nodes[0]["avg_total_ms"].as_f64().unwrap() > fast_total,
-        "limit=1 should return the slowest node"
+    assert_eq!(
+        get_json(&server, &profiling("&sort=asc")).await,
+        json!({ "network_avg_total_ms": 800.0, "nodes": [fast, slow] })
+    );
+    assert_eq!(
+        get_json(&server, &profiling("&limit=1")).await,
+        json!({ "network_avg_total_ms": 800.0, "nodes": [slow] })
+    );
+    assert_eq!(
+        get_json(&server, &profiling("&core=3")).await,
+        json!({
+            "network_avg_total_ms": 400.0,
+            "nodes": [profiling_row(1, 2, 0, FAST_STAGES, 1.0)],
+        })
     );
 }
 
+/// Failed work packages count towards a guarantor's failure rate but not its
+/// timings, even the time they spent before failing; work packages still in
+/// flight are not counted yet. A guarantor whose work packages all failed has
+/// no timings, sorts last either way and is left out of the network average.
 #[tokio::test]
 async fn test_grafana_validator_profiling_with_failures() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // 2 successful pipelines
-    for i in 0u64..2 {
-        let sid = 9100 + i;
-        let base = ts + i * 1_000_000;
-        let events = vec![
-            common::wp_received_event(base, sid, 5),
-            common::authorized_event(base + 100_000, sid),
-            common::refined_event(base + 200_000, sid),
-            common::work_report_built_event(base + 300_000, sid),
-            common::guarantee_built_event(base + 400_000, sid),
-            common::guarantees_distributed_event(base + 500_000, sid),
-        ];
-        send_events(&mut stream, &events).await;
-    }
-
-    // 1 failed pipeline
-    let sid_fail = 9102;
-    let events = vec![
-        common::wp_received_event(ts + 3_000_000, sid_fail, 5),
-        common::wp_failed_event(ts + 3_100_000, sid_fail),
-    ];
-    send_events(&mut stream, &events).await;
-
+    let (mut nodes, rotation) = send_profiled_work_packages(port, &telemetry).await;
+    let failing_at = rotation + 2 * SLOT_MICROS;
+    let slow_authorization = [10, 5000, 100, 100, 100, 100];
+    let submission_id = send_paced_work_package(
+        &mut nodes[0],
+        failing_at,
+        3,
+        wp_hash(4),
+        Stage::Authorized,
+        slow_authorization,
+    )
+    .await;
+    let failed = common::wp_failed_event(failing_at + millis(5100), submission_id);
+    send_events(&mut nodes[0], &[failed]).await;
+    send_work_package(
+        &mut nodes[0],
+        rotation + 3 * SLOT_MICROS,
+        3,
+        wp_hash(5),
+        Stage::Refined,
+    )
+    .await;
+    let mut failing_guarantor = connect_test_node(port, 3, &telemetry).await;
+    let submission_id = send_work_package(
+        &mut failing_guarantor,
+        rotation,
+        7,
+        wp_hash(6),
+        Stage::Received,
+    )
+    .await;
+    let failed = common::wp_failed_event(stage_at(rotation, Stage::Authorized), submission_id);
+    send_events(&mut failing_guarantor, &[failed]).await;
     common::flush_all(&telemetry).await;
 
+    let no_timings = json!({
+        "node_id": common::node_id_hex(3),
+        "wp_count": 1,
+        "failures": 1,
+        "failure_rate": 1.0,
+        "avg_authorize_ms": null,
+        "avg_refine_ms": null,
+        "avg_report_ms": null,
+        "avg_guarantee_ms": null,
+        "avg_distribute_ms": null,
+        "avg_total_ms": null,
+        "slowdown_factor": null,
+    });
+    let fast = profiling_row(1, 3, 1, FAST_STAGES, 0.5);
+    let slow = profiling_row(2, 1, 0, SLOW_STAGES, 1.5);
     let path = format!("/api/grafana/validator-profiling?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json["nodes"].as_array().expect("nodes should be an array");
-    assert_eq!(arr.len(), 1, "expected 1 node");
-
-    let entry = &arr[0];
-    assert_eq!(entry["wp_count"].as_i64().unwrap(), 3);
-    assert_eq!(entry["failures"].as_i64().unwrap(), 1);
-    let failure_rate = entry["failure_rate"].as_f64().unwrap();
-    assert!(
-        (failure_rate - 1.0 / 3.0).abs() < 0.01,
-        "failure_rate should be ~0.333: {}",
-        failure_rate
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({ "network_avg_total_ms": 800.0, "nodes": [slow, fast, no_timings] })
     );
-    assert!(
-        json["network_avg_total_ms"].is_number(),
-        "missing network_avg_total_ms"
+    let path = format!(
+        "/api/grafana/validator-profiling?{}&sort=asc",
+        time_range_params()
+    );
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({ "network_avg_total_ms": 800.0, "nodes": [fast, slow, no_timings] })
     );
 }
 
+/// A profiling row as a timeseries bucket starting at `minute`.
+fn profiling_bucket(row: Value, minute: u64) -> Value {
+    let mut bucket = with_fields(row, json!({ "ts": json_time(minute) }));
+    let fields = bucket.as_object_mut().unwrap();
+    fields.remove("failure_rate");
+    fields.remove("slowdown_factor");
+    bucket
+}
+
+/// Per bucket, each guarantor gets the same averages as in the summary. A
+/// node or core filter keeps that guarantor's or core's work packages.
 #[tokio::test]
 async fn test_grafana_validator_profiling_timeseries() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    let sid: u64 = 9200;
-
-    let events = vec![
-        common::wp_received_event(ts, sid, 3),
-        common::authorized_event(ts + 100_000, sid),
-        common::refined_event(ts + 200_000, sid),
-        common::work_report_built_event(ts + 300_000, sid),
-        common::guarantee_built_event(ts + 400_000, sid),
-        common::guarantees_distributed_event(ts + 500_000, sid),
-    ];
-    send_events(&mut stream, &events).await;
+    let (_nodes, minute) = send_profiled_work_packages(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
-    // Node ID for test node 1 = [1; 32] hex-encoded
-    let node_id_hex = "01".repeat(32);
-    let path = format!(
-        "/api/grafana/validator-profiling-timeseries?{}&interval=1m&node={}",
-        time_range_params(),
-        node_id_hex,
+    let fast = profiling_bucket(profiling_row(1, 2, 0, FAST_STAGES, 0.5), minute);
+    let slow = profiling_bucket(profiling_row(2, 1, 0, SLOW_STAGES, 1.5), minute);
+    let timeseries = |filter: &str| {
+        format!(
+            "/api/grafana/validator-profiling-timeseries?{}&interval=1m{filter}",
+            time_range_params()
+        )
+    };
+    assert_eq!(
+        get_json(&server, &timeseries("")).await,
+        json!([fast, slow])
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return an array");
-    assert!(!arr.is_empty(), "should have at least 1 bucket");
-
-    let bucket = &arr[0];
-    assert!(bucket.get("ts").is_some(), "missing ts");
-    assert!(bucket.get("node_id").is_some(), "missing node_id");
-    assert!(bucket.get("wp_count").is_some(), "missing wp_count");
-    assert!(
-        bucket.get("avg_authorize_ms").is_some(),
-        "missing avg_authorize_ms"
+    let node_2 = format!("&node={}", common::node_id_hex(2));
+    assert_eq!(get_json(&server, &timeseries(&node_2)).await, json!([slow]));
+    assert_eq!(
+        get_json(&server, &timeseries("&core=3")).await,
+        json!([fast])
     );
-    assert!(bucket.get("avg_total_ms").is_some(), "missing avg_total_ms");
-    assert_eq!(bucket["wp_count"].as_i64().unwrap(), 1);
 }
 
+/// Without a node filter only the 20 slowest guarantors are charted: of 21,
+/// the fastest is left out.
 #[tokio::test]
-async fn test_grafana_validator_profiling_failures_only_node() {
+async fn test_grafana_validator_profiling_timeseries_top_20_slowest() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Send only failed pipelines — no distributed WPs
-    for i in 0u64..3 {
-        let sid = 9300 + i;
-        let events = vec![
-            common::wp_received_event(ts + i * 1_000_000, sid, 5),
-            common::wp_failed_event(ts + i * 1_000_000 + 50_000, sid),
-        ];
-        send_events(&mut stream, &events).await;
+    let rotation = rotation_start(1);
+    let mut guarantors = Vec::new();
+    for node_id in 1..=21 {
+        let mut guarantor = connect_test_node(port, node_id, &telemetry).await;
+        let refine_millis = 100 * u64::from(node_id);
+        send_paced_work_package(
+            &mut guarantor,
+            rotation,
+            u16::from(node_id) / 3,
+            wp_hash(node_id),
+            Stage::Distributed,
+            [10, 20, refine_millis, 30, 10, 40],
+        )
+        .await;
+        guarantors.push(guarantor);
     }
-
     common::flush_all(&telemetry).await;
 
-    let path = format!("/api/grafana/validator-profiling?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json["nodes"].as_array().expect("nodes should be an array");
-    assert_eq!(arr.len(), 1, "expected 1 node (failures-only)");
-
-    let entry = &arr[0];
-    assert_eq!(entry["wp_count"].as_i64().unwrap(), 3);
-    assert_eq!(entry["failures"].as_i64().unwrap(), 3);
-    assert_eq!(entry["failure_rate"].as_f64().unwrap(), 1.0);
-    // No distributed WPs → all timing AVGs should be null
-    assert!(
-        entry["avg_total_ms"].is_null(),
-        "avg_total_ms should be null for failures-only node"
+    let path = format!(
+        "/api/grafana/validator-profiling-timeseries?{}&interval=1m",
+        time_range_params()
     );
-    assert!(
-        entry["avg_authorize_ms"].is_null(),
-        "avg_authorize_ms should be null"
-    );
-    assert!(
-        entry["slowdown_factor"].is_null(),
-        "slowdown_factor should be null"
-    );
+    let charted: Vec<String> = get_json(&server, &path)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["node_id"].as_str().unwrap().to_string())
+        .collect();
+    let slowest_20: Vec<String> = (2..=21).map(common::node_id_hex).collect();
+    assert_eq!(charted, slowest_20);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
