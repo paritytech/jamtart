@@ -2506,367 +2506,555 @@ async fn test_grafana_guarantee_convergence() {
 // Assurance Convergence
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The JSON the API returns for the JCE timestamp `jce_micros`.
+fn json_time(jce_micros: u64) -> Value {
+    let unix_micros = JCE_EPOCH_UNIX_MICROS + jce_micros as i64;
+    json!(chrono::DateTime::from_timestamp_micros(unix_micros).unwrap())
+}
+
+/// The only row of a timeseries, without its bucket timestamp.
+fn single_bucket(rows: &Value) -> Value {
+    let [row] = rows.as_array().unwrap().as_slice() else {
+        panic!("expected one time bucket, got {rows}");
+    };
+    let mut row = row.clone();
+    row.as_object_mut().unwrap().remove("ts");
+    row
+}
+
+fn slot_start(slot: u32) -> u64 {
+    u64::from(slot) * SLOT_MICROS
+}
+
+/// Node `author` authors the block at `slot` and every other node imports it.
+async fn send_block(nodes: &mut [TestNode], author: u8, slot: u32) {
+    let authoring_at = slot_start(slot);
+    for (node_id, node) in (1..).zip(nodes.iter_mut()) {
+        if node_id == author {
+            let authoring_id =
+                send_events(node, &[common::authoring_event(authoring_at, slot)]).await[0];
+            let authored = common::authored_event_with_hash(
+                authoring_at + millis(400),
+                authoring_id,
+                common::block_hash(slot),
+            );
+            send_events(node, &[authored]).await;
+        } else {
+            let imported_at = authoring_at + millis(500 + 10 * u64::from(node_id));
+            send_events(
+                node,
+                &[common::importing_event(
+                    imported_at,
+                    slot,
+                    common::block_hash(slot),
+                )],
+            )
+            .await;
+        }
+    }
+}
+
+/// Node `sender` distributes its assurance anchored on the block at `slot`,
+/// `distributed_after` ms into the slot; each `(receiver, delay)` node receives
+/// it `delay` ms later.
+async fn send_assurance(
+    nodes: &mut [TestNode],
+    slot: u32,
+    sender: u8,
+    distributed_after: u64,
+    receptions: &[(u8, u64)],
+) {
+    let anchor = common::block_hash(slot);
+    let distributed_at = slot_start(slot) + millis(distributed_after);
+    send_events(
+        &mut nodes[usize::from(sender) - 1],
+        &[common::distributing_assurance_event(distributed_at, anchor)],
+    )
+    .await;
+    for &(receiver, delay) in receptions {
+        let received = common::assurance_received_event_with(
+            distributed_at + millis(delay),
+            anchor,
+            [sender; 32],
+        );
+        send_events(&mut nodes[usize::from(receiver) - 1], &[received]).await;
+    }
+}
+
+/// Validators 1-4 report. Node 1 authors the block at the first slot of the
+/// last rotation; nodes 1, 2 and 3 assure it, each assurance received by the
+/// other three nodes, and node 4 also receives the assurance of validator 5,
+/// which does not report. Node 2 authors the next block, which only node 1
+/// assures. Returns the slot of the first block.
+async fn send_assurances(port: u16, telemetry: &Arc<TelemetryServer>) -> u32 {
+    let slot = slot_at(rotation_start(1));
+    let mut nodes = Vec::new();
+    for node_id in 1..=4 {
+        nodes.push(connect_test_node(port, node_id, telemetry).await);
+    }
+    send_block(&mut nodes, 1, slot).await;
+    send_assurance(&mut nodes, slot, 1, 1000, &[(2, 15), (3, 30), (4, 80)]).await;
+    send_assurance(&mut nodes, slot, 2, 1020, &[(1, 5), (3, 25), (4, 200)]).await;
+    send_assurance(&mut nodes, slot, 3, 1050, &[(1, 10), (2, 60), (4, 400)]).await;
+    let from_unreported_validator = common::assurance_received_event_with(
+        slot_start(slot) + millis(1500),
+        common::block_hash(slot),
+        [5; 32],
+    );
+    send_events(&mut nodes[3], &[from_unreported_validator]).await;
+
+    send_block(&mut nodes, 2, slot + 1).await;
+    send_assurance(&mut nodes, slot + 1, 1, 1000, &[(2, 12), (3, 35), (4, 70)]).await;
+    slot
+}
+
+/// One sender's row with three receivers: the median is the middle delay and
+/// every higher percentile is the slowest one.
+fn assurance_sender_row(
+    slot: u32,
+    sender: u8,
+    distributed_after: u64,
+    median: i64,
+    slowest: i64,
+) -> Value {
+    json!({
+        "anchor": hex::encode(common::block_hash(slot)),
+        "slot": slot,
+        "sender_node_id": common::node_id_hex(sender),
+        "node_count": 3,
+        "p50_ms": median,
+        "p75_ms": slowest,
+        "p95_ms": slowest,
+        "p99_ms": slowest,
+        "p100_ms": slowest,
+        "distributed_at": json_time(slot_start(slot) + millis(distributed_after)),
+    })
+}
+
+/// Per anchor, the reception delays of all senders are pooled: the first block's
+/// nine delays (5, 10, 15, 25, 30, 60, 80, 200, 400 ms) have median 30 ms, and
+/// its senders started 0, 20 and 50 ms after the first. The reception from
+/// validator 5, which never reported distributing, is not a measurement.
 #[tokio::test]
 async fn test_grafana_assurance_convergence() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let now = common::now_jce_micros();
-    let anchor = [0xDD; 32];
-
-    // Node X: sends Importing to populate HeaderHashLookup
-    let mut stream_x = connect_test_node(port, 10, &telemetry).await;
-    send_events(&mut stream_x, &[common::importing_event(now, 500, anchor)]).await;
-
-    // Node A: sender — distributes assurance
-    let mut stream_a = connect_test_node(port, 1, &telemetry).await;
-    // peer_id for node 1 = [1; 32] (connect_test_node uses [node_id; 32])
-    let sender_a_peer_id = [1u8; 32];
-    send_events(
-        &mut stream_a,
-        &[
-            common::distributing_assurance_event(now + 100_000, anchor), // distributed_at = now + 100ms
-        ],
-    )
-    .await;
-
-    // Nodes B, C: receivers
-    let mut stream_b = connect_test_node(port, 2, &telemetry).await;
-    let mut stream_c = connect_test_node(port, 3, &telemetry).await;
-    send_events(
-        &mut stream_b,
-        &[
-            common::assurance_received_event_with(now + 200_000, anchor, sender_a_peer_id), // +100ms after distribution
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream_c,
-        &[
-            common::assurance_received_event_with(now + 300_000, anchor, sender_a_peer_id), // +200ms after distribution
-        ],
-    )
-    .await;
-
+    let slot = send_assurances(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
-    // Test overview endpoint
     let path = format!("/api/grafana/assurance-convergence?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "should have at least one anchor");
-    let row = &arr[0];
-    assert_eq!(row["slot"].as_i64(), Some(500));
-    assert!(
-        row["sender_count"].as_i64().unwrap_or(0) >= 1,
-        "expected sender_count >= 1"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([
+            {
+                "anchor": hex::encode(common::block_hash(slot)),
+                "slot": slot,
+                "slot_timestamp": json_time(slot_start(slot)),
+                "sender_count": 3,
+                "receiver_count": 9,
+                "p50_ms": 30,
+                "p75_ms": 80,
+                "p95_ms": 400,
+                "p99_ms": 400,
+                "p100_ms": 400,
+                "dist_start_p50_ms": 20,
+                "dist_start_p95_ms": 50,
+                "dist_start_p99_ms": 50,
+                "dist_start_p100_ms": 50,
+                "first_distributed_at": json_time(slot_start(slot) + millis(1000)),
+                "last_distributed_at": json_time(slot_start(slot) + millis(1050)),
+            },
+            {
+                "anchor": hex::encode(common::block_hash(slot + 1)),
+                "slot": slot + 1,
+                "slot_timestamp": json_time(slot_start(slot + 1)),
+                "sender_count": 1,
+                "receiver_count": 3,
+                "p50_ms": 35,
+                "p75_ms": 70,
+                "p95_ms": 70,
+                "p99_ms": 70,
+                "p100_ms": 70,
+                "dist_start_p50_ms": 0,
+                "dist_start_p95_ms": 0,
+                "dist_start_p99_ms": 0,
+                "dist_start_p100_ms": 0,
+                "first_distributed_at": json_time(slot_start(slot + 1) + millis(1000)),
+                "last_distributed_at": json_time(slot_start(slot + 1) + millis(1000)),
+            },
+        ])
     );
-    assert!(row["p50_ms"].is_number(), "expected p50_ms");
+}
 
-    // Test senders endpoint
-    let path = format!(
-        "/api/grafana/assurance-convergence/senders?{}",
-        time_range_params()
+/// Each sender's delays are summarised on their own, ordered by when it
+/// started distributing; `node` and `anchor` narrow the list to one validator
+/// or one block.
+#[tokio::test]
+async fn test_grafana_assurance_convergence_senders() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let slot = send_assurances(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let senders = |filters: String| {
+        let path = format!(
+            "/api/grafana/assurance-convergence/senders?{filters}{}",
+            time_range_params()
+        );
+        let server = &server;
+        async move { get_json(server, &path).await }
+    };
+    let node_1_first_block = assurance_sender_row(slot, 1, 1000, 30, 80);
+    let node_2_first_block = assurance_sender_row(slot, 2, 1020, 25, 200);
+    let node_3_first_block = assurance_sender_row(slot, 3, 1050, 60, 400);
+    let node_1_second_block = assurance_sender_row(slot + 1, 1, 1000, 35, 70);
+
+    assert_eq!(
+        senders(String::new()).await,
+        json!([
+            node_1_first_block,
+            node_2_first_block,
+            node_3_first_block,
+            node_1_second_block
+        ])
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "should have at least one sender row");
-    let row = &arr[0];
-    assert!(row["sender_node_id"].is_string(), "expected sender_node_id");
-    assert!(
-        row["node_count"].as_i64().unwrap_or(0) >= 2,
-        "expected node_count >= 2"
+    let node_1 = format!("node={}&", common::node_id_hex(1));
+    assert_eq!(
+        senders(node_1).await,
+        json!([node_1_first_block, node_1_second_block])
     );
+    let first_block = format!("anchor={}&", hex::encode(common::block_hash(slot)));
+    assert_eq!(
+        senders(first_block.clone()).await,
+        json!([node_1_first_block, node_2_first_block, node_3_first_block])
+    );
+    let first_block_node_2 = format!("{first_block}node={}&", common::node_id_hex(2));
+    assert_eq!(
+        senders(first_block_node_2).await,
+        json!([node_2_first_block])
+    );
+}
 
-    // Test interval mode on overview endpoint
+/// In interval mode the twelve delays of both blocks are pooled into one
+/// latency histogram per bucket, and percentiles report the upper edge of the
+/// histogram bucket they fall in: the median 30-35 ms reads as 50 ms. The
+/// senders view pools the same delays, and its `node` filter keeps only node 1's
+/// six (12, 15, 30, 35, 70, 80 ms).
+#[tokio::test]
+async fn test_grafana_assurance_convergence_interval() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let slot = send_assurances(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let all_delays = json!([{
+        "ts": json_time(slot_start(slot)),
+        "p50_ms": 50,
+        "p75_ms": 75,
+        "p95_ms": 500,
+        "p99_ms": 500,
+        "p100_ms": 500,
+        "sample_count": 12,
+    }]);
     let path = format!(
         "/api/grafana/assurance-convergence?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+    assert_eq!(get_json(&server, &path).await, all_delays);
 
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "assurance interval mode should have data");
-    let row = &arr[0];
-    assert!(row["ts"].is_string(), "expected ts in interval mode");
-    assert!(
-        row["sample_count"].as_i64().unwrap_or(0) > 0,
-        "expected sample_count > 0"
-    );
-    assert!(
-        row["p50_ms"].is_number(),
-        "expected p50_ms in interval mode"
-    );
-
-    // Test interval mode on senders endpoint
     let path = format!(
         "/api/grafana/assurance-convergence/senders?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+    assert_eq!(get_json(&server, &path).await, all_delays);
 
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "senders interval mode should have data");
-    let row = &arr[0];
-    assert!(
-        row["ts"].is_string(),
-        "expected ts in senders interval mode"
+    let path = format!(
+        "/api/grafana/assurance-convergence/senders?node={}&{}&interval=1m",
+        common::node_id_hex(1),
+        time_range_params()
     );
-    assert!(
-        row["sample_count"].as_i64().unwrap_or(0) > 0,
-        "expected sample_count > 0"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([{
+            "ts": json_time(slot_start(slot)),
+            "p50_ms": 50,
+            "p75_ms": 75,
+            "p95_ms": 100,
+            "p99_ms": 100,
+            "p100_ms": 100,
+            "sample_count": 6,
+        }])
     );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DA Tracker — da-stats endpoint
+// DA Tracker — da-stats and shard-latency
 // ─────────────────────────────────────────────────────────────────────────────
 
+const ERASURE_ROOT_1: [u8; 32] = [0xE1; 32];
+const ERASURE_ROOT_2: [u8; 32] = [0xE2; 32];
+
+/// Node 2 guarantees the work report with erasure root 1 and node 3 the one with
+/// erasure root 2; assurers fetch their own shard index from the guarantor.
+/// Node 1 fetches shard 1 of both reports (30 ms from node 2, 50 ms from node 3),
+/// node 3 fetches shard 3 from node 2 (70 ms) and node 4's request for shard 4
+/// fails after 1500 ms without reaching node 2. Guarantors take requests in
+/// within 3 and 11 ms (node 2) and 5 ms (node 3). Node 2 also hears of two
+/// preimages and forgets one; node 4 fails to receive a preimage announcement.
+async fn send_shard_distribution(port: u16, telemetry: &Arc<TelemetryServer>) -> Vec<TestNode> {
+    let start = rotation_start(1);
+    let at = |offset: u64| start + millis(offset);
+    let mut node_1 = connect_test_node(port, 1, telemetry).await;
+    let mut node_2 = connect_test_node(port, 2, telemetry).await;
+    let mut node_3 = connect_test_node(port, 3, telemetry).await;
+    let mut node_4 = connect_test_node(port, 4, telemetry).await;
+
+    let requests = send_events(
+        &mut node_1,
+        &[
+            common::sending_shard_request_event(at(0), [2; 32], ERASURE_ROOT_1, 1),
+            common::sending_shard_request_event(at(1), [3; 32], ERASURE_ROOT_2, 1),
+        ],
+    )
+    .await;
+    send_events(
+        &mut node_1,
+        &[
+            Event::ShardRequestSent {
+                timestamp: at(2),
+                request_id: requests[0],
+            },
+            Event::ShardRequestSent {
+                timestamp: at(3),
+                request_id: requests[1],
+            },
+            common::shards_transferred_event(at(30), requests[0]),
+            common::shards_transferred_event(at(51), requests[1]),
+        ],
+    )
+    .await;
+
+    let from_node_3 = send_events(
+        &mut node_3,
+        &[
+            common::receiving_shard_request_event(at(4), [1; 32]),
+            common::sending_shard_request_event(at(8), [2; 32], ERASURE_ROOT_1, 3),
+        ],
+    )
+    .await;
+    let (serving_node_1, fetching) = (from_node_3[0], from_node_3[1]);
+    send_events(
+        &mut node_3,
+        &[
+            common::shard_request_received_event(at(9), serving_node_1, ERASURE_ROOT_2, 1),
+            Event::ShardRequestSent {
+                timestamp: at(10),
+                request_id: fetching,
+            },
+            common::shards_transferred_event(at(50), serving_node_1),
+            common::shards_transferred_event(at(78), fetching),
+        ],
+    )
+    .await;
+
+    let serving_node_1 = send_events(
+        &mut node_2,
+        &[common::receiving_shard_request_event(at(4), [1; 32])],
+    )
+    .await[0];
+    send_events(
+        &mut node_2,
+        &[common::shard_request_received_event(
+            at(7),
+            serving_node_1,
+            ERASURE_ROOT_1,
+            1,
+        )],
+    )
+    .await;
+    let serving_node_3 = send_events(
+        &mut node_2,
+        &[common::receiving_shard_request_event(at(11), [3; 32])],
+    )
+    .await[0];
+    send_events(
+        &mut node_2,
+        &[
+            common::shard_request_received_event(at(22), serving_node_3, ERASURE_ROOT_1, 3),
+            common::shards_transferred_event(at(29), serving_node_1),
+            common::shards_transferred_event(at(77), serving_node_3),
+            common::preimage_announced_event(at(100), 7),
+            common::preimage_announced_event(at(200), 7),
+            Event::AnnouncedPreimageForgotten {
+                timestamp: at(300),
+                service: 7,
+                hash: [0xCC; 32],
+                length: 1024,
+                reason: AnnouncedPreimageForgetReason::ProvidedOnChain,
+            },
+        ],
+    )
+    .await;
+
+    let request = send_events(
+        &mut node_4,
+        &[common::sending_shard_request_event(
+            at(12),
+            [2; 32],
+            ERASURE_ROOT_1,
+            4,
+        )],
+    )
+    .await[0];
+    send_events(
+        &mut node_4,
+        &[
+            common::shard_request_failed_event_with_id(at(1512), request, "timeout"),
+            Event::PreimageAnnouncementFailed {
+                timestamp: at(1600),
+                peer: [5; 32],
+                announcer: ConnectionSide::Remote,
+                reason: BoundedString::new("stream reset").unwrap(),
+            },
+        ],
+    )
+    .await;
+    vec![node_1, node_2, node_3, node_4]
+}
+
+/// One node's da-stats row with every count zero and no latency samples.
+fn idle_da_stats(node_id: u8) -> Value {
+    json!({
+        "node_id": common::node_id_hex(node_id),
+        "shard_requests_sent": 0,
+        "shard_requests_received": 0,
+        "shard_sent_confirmed": 0,
+        "shard_received_confirmed": 0,
+        "shards_transferred": 0,
+        "shard_failures": 0,
+        "preimage_ann_failures": 0,
+        "preimages_announced": 0,
+        "preimages_forgotten": 0,
+        "assurer_avg_latency_ms": null,
+        "assurer_latency_samples": 0,
+        "guarantor_avg_latency_ms": null,
+        "guarantor_latency_samples": 0,
+        "active_shards": 0,
+    })
+}
+
+fn with_fields(mut row: Value, fields: Value) -> Value {
+    for (key, value) in fields.as_object().unwrap() {
+        row[key] = value.clone();
+    }
+    row
+}
+
+/// Each node's shard work is counted from the side it played: node 3 both
+/// fetches as an assurer and serves as a guarantor, so it has both averages and
+/// two transfers. A failed request still counts its time to failure in the
+/// assurer average. The busiest transferrers come first, and `node` keeps one node.
 #[tokio::test]
 async fn test_grafana_da_stats() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let now = common::now_jce_micros();
-    let erasure_root = [0xEE; 32];
-    let guarantor_peer = [0x55; 32];
-
-    // Node A: assurer — send shard request then transfer completes
-    let mut stream_a = connect_test_node(port, 1, &telemetry).await;
-    // Event IDs: first event after connection is event_id=0 (NodeInformation doesn't count)
-    // Actually event IDs are per-node, starting from 0 after the NodeInformation
-    send_events(
-        &mut stream_a,
-        &[
-            common::sending_shard_request_event(now, guarantor_peer, erasure_root, 42),
-            // event_id=0 for this node
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream_a,
-        &[
-            common::shards_transferred_event(now + 50_000, 0), // request_id=0, +50ms
-        ],
-    )
-    .await;
-
+    let _nodes = send_shard_distribution(port, &telemetry).await;
     common::flush_all(&telemetry).await;
+
+    let node_3 = with_fields(
+        idle_da_stats(3),
+        json!({
+            "shard_requests_sent": 1,
+            "shard_requests_received": 1,
+            "shard_sent_confirmed": 1,
+            "shard_received_confirmed": 1,
+            "shards_transferred": 2,
+            "assurer_avg_latency_ms": 70.0,
+            "assurer_latency_samples": 1,
+            "guarantor_avg_latency_ms": 5.0,
+            "guarantor_latency_samples": 1,
+            "active_shards": 1,
+        }),
+    );
+    let mut expected = vec![
+        with_fields(
+            idle_da_stats(1),
+            json!({
+                "shard_requests_sent": 2,
+                "shard_sent_confirmed": 2,
+                "shards_transferred": 2,
+                "assurer_avg_latency_ms": 40.0,
+                "assurer_latency_samples": 2,
+            }),
+        ),
+        with_fields(
+            idle_da_stats(2),
+            json!({
+                "shard_requests_received": 2,
+                "shard_received_confirmed": 2,
+                "shards_transferred": 2,
+                "preimages_announced": 2,
+                "preimages_forgotten": 1,
+                "guarantor_avg_latency_ms": 7.0,
+                "guarantor_latency_samples": 2,
+                "active_shards": 2,
+            }),
+        ),
+        node_3.clone(),
+    ];
+    let node_4 = with_fields(
+        idle_da_stats(4),
+        json!({
+            "shard_requests_sent": 1,
+            "shard_failures": 1,
+            "preimage_ann_failures": 1,
+            "assurer_avg_latency_ms": 1500.0,
+            "assurer_latency_samples": 1,
+        }),
+    );
 
     let path = format!("/api/grafana/da-stats?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+    let mut rows = get_json(&server, &path).await.as_array().unwrap().clone();
+    assert_eq!(rows.pop(), Some(node_4));
+    rows.sort_by_key(|row| row["node_id"].as_str().unwrap().to_string());
+    expected.sort_by_key(|row| row["node_id"].as_str().unwrap().to_string());
+    assert_eq!(rows, expected);
 
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "should have at least one node");
-    // Find node A's row
-    let node_a_id = hex::encode([1u8; 32]);
-    let node_a_row = arr
-        .iter()
-        .find(|r| r["node_id"].as_str() == Some(&node_a_id));
-    assert!(node_a_row.is_some(), "expected node A row");
-    let row = node_a_row.unwrap();
-    assert!(row["shard_requests_sent"].as_i64().unwrap_or(0) >= 1);
-    assert!(row["shards_transferred"].as_i64().unwrap_or(0) >= 1);
+    let path = format!(
+        "/api/grafana/da-stats?node={}&{}",
+        common::node_id_hex(3),
+        time_range_params()
+    );
+    assert_eq!(get_json(&server, &path).await, json!([node_3]));
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Shard Latency Histogram — end-to-end
-// ─────────────────────────────────────────────────────────────────────────────
-
+/// Shard latencies of all nodes are pooled per side and reported as the upper
+/// edge of their histogram bucket. Assurer round-trips 30, 50, 70 and 1500 ms
+/// (the failure): median in 50-100 ms, slowest in 1-2 s. Guarantor intake 3, 5
+/// and 11 ms: median in 5-10 ms, slowest in 10-25 ms.
 #[tokio::test]
-async fn test_grafana_shard_latency_histogram() {
+async fn test_grafana_shard_latency() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let now = common::now_jce_micros();
-    let erasure_root = [0xEE; 32];
-    let guarantor_peer = [0x55; 32];
-
-    // Node A: assurer — 3 shard requests with known delays
-    // Event IDs are sequential per node starting from 0.
-    let mut stream_a = connect_test_node(port, 1, &telemetry).await;
-
-    // Request 1: 5ms delay (5000 us)
-    send_events(
-        &mut stream_a,
-        &[
-            common::sending_shard_request_event(now, guarantor_peer, erasure_root, 10), // event_id=0
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream_a,
-        &[
-            common::shards_transferred_event(now + 5_000, 0), // request_id=0, +5ms
-        ],
-    )
-    .await;
-
-    // Request 2: 50ms delay (50000 us)
-    send_events(
-        &mut stream_a,
-        &[
-            common::sending_shard_request_event(now + 100_000, guarantor_peer, erasure_root, 11), // event_id=2
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream_a,
-        &[
-            common::shards_transferred_event(now + 150_000, 2), // request_id=2, +50ms
-        ],
-    )
-    .await;
-
-    // Request 3: 200ms delay (200000 us)
-    send_events(
-        &mut stream_a,
-        &[
-            common::sending_shard_request_event(now + 300_000, guarantor_peer, erasure_root, 12), // event_id=4
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream_a,
-        &[
-            common::shards_transferred_event(now + 500_000, 4), // request_id=4, +200ms
-        ],
-    )
-    .await;
-
+    let _nodes = send_shard_distribution(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/shard-latency?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json
-        .as_array()
-        .expect("shard-latency should return an array");
-    assert!(!arr.is_empty(), "should have at least one time bucket");
-
-    // Check assurer samples >= 3
-    let total_samples: i64 = arr
-        .iter()
-        .map(|r| r["assurer_samples"].as_i64().unwrap_or(0))
-        .sum();
-    assert!(
-        total_samples >= 3,
-        "expected assurer_samples >= 3, got {}",
-        total_samples
-    );
-
-    // The p50 should be reasonable — with 3 samples at 5ms, 50ms, 200ms
-    // the median is 50ms, which falls in bucket 25-50ms or 50-100ms
-    let row = &arr[0];
-    assert!(
-        row["assurer_p50"].is_number(),
-        "expected assurer_p50 to be a number"
-    );
-    let p50 = row["assurer_p50"].as_i64().unwrap_or(0);
-    assert!(
-        p50 > 0 && p50 < 500,
-        "expected p50 in reasonable range (0-500ms), got {}",
-        p50
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Shard Latency with Failures
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[tokio::test]
-async fn test_grafana_shard_latency_with_failure() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let now = common::now_jce_micros();
-    let erasure_root = [0xEE; 32];
-    let guarantor_peer = [0x55; 32];
-
-    // Node A: assurer — send SendingShardRequest then ShardRequestFailed
-    let mut stream_a = connect_test_node(port, 1, &telemetry).await;
-
-    // Request that fails after 10ms
-    send_events(
-        &mut stream_a,
-        &[
-            common::sending_shard_request_event(now, guarantor_peer, erasure_root, 10), // event_id=0
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream_a,
-        &[
-            common::shard_request_failed_event_with_id(now + 10_000, 0, "timeout"), // request_id=0, +10ms
-        ],
-    )
-    .await;
-
-    // Request that succeeds after 20ms (to confirm both paths work on same node)
-    send_events(
-        &mut stream_a,
-        &[
-            common::sending_shard_request_event(now + 100_000, guarantor_peer, erasure_root, 11), // event_id=2
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream_a,
-        &[
-            common::shards_transferred_event(now + 120_000, 2), // request_id=2, +20ms
-        ],
-    )
-    .await;
-
-    common::flush_all(&telemetry).await;
-
-    let path = format!(
-        "/api/grafana/shard-latency?{}&interval=1m",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json
-        .as_array()
-        .expect("shard-latency should return an array");
-    assert!(!arr.is_empty(), "should have at least one time bucket");
-
-    // Sum failed_count across all buckets
-    let total_failed: i64 = arr
-        .iter()
-        .map(|r| r["failed_count"].as_i64().unwrap_or(0))
-        .sum();
-    assert!(
-        total_failed >= 1,
-        "expected failed_count >= 1, got {}",
-        total_failed
-    );
-
-    // Sum assurer_samples: both the failed and successful request contribute
-    // (failed still measures latency in the assurer histogram)
-    let total_samples: i64 = arr
-        .iter()
-        .map(|r| r["assurer_samples"].as_i64().unwrap_or(0))
-        .sum();
-    assert!(
-        total_samples >= 2,
-        "expected assurer_samples >= 2 (1 failed + 1 success), got {}",
-        total_samples
+    assert_eq!(
+        single_bucket(&get_json(&server, &path).await),
+        json!({
+            "assurer_p50": 100,
+            "assurer_p75": 100,
+            "assurer_p95": 2000,
+            "assurer_p99": 2000,
+            "assurer_p100": 2000,
+            "assurer_samples": 4,
+            "guarantor_p50": 10,
+            "guarantor_p75": 25,
+            "guarantor_p95": 25,
+            "guarantor_p99": 25,
+            "guarantor_p100": 25,
+            "guarantor_samples": 3,
+            "failed_count": 1,
+        })
     );
 }
 
@@ -2947,97 +3135,61 @@ async fn test_grafana_guarantee_convergence_detail_wp_hash_with_0x_prefix() {
 // Assurance Convergence — pending buffer path (receiver before sender)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Receptions reported before the sender's DistributingAssurance are kept and
+/// measured once the sender reports, as if they had arrived in order.
 #[tokio::test]
 async fn test_grafana_assurance_convergence_pending_buffer() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let now = common::now_jce_micros();
-    let anchor = [0xCC; 32];
-
-    // Step 1: send Importing on any node to populate HeaderHashLookup (anchor → slot)
-    let mut stream_x = connect_test_node(port, 10, &telemetry).await;
-    send_events(&mut stream_x, &[common::importing_event(now, 600, anchor)]).await;
-
-    // Step 2: send AssuranceReceived BEFORE DistributingAssurance (out-of-order)
-    // Node B: receiver — sees assurance from sender (node 1, peer_id=[1;32])
-    let sender_peer_id = [1u8; 32];
-    let mut stream_b = connect_test_node(port, 2, &telemetry).await;
+    let slot = slot_at(rotation_start(1));
+    let anchor = common::block_hash(slot);
+    let distributed_at = slot_start(slot) + millis(1000);
+    let mut nodes = Vec::new();
+    for node_id in 1..=4 {
+        nodes.push(connect_test_node(port, node_id, &telemetry).await);
+    }
+    send_block(&mut nodes, 1, slot).await;
+    for (receiver, delay) in [(2, 100), (3, 150), (4, 250)] {
+        let received =
+            common::assurance_received_event_with(distributed_at + millis(delay), anchor, [1; 32]);
+        send_events(&mut nodes[receiver - 1], &[received]).await;
+    }
     send_events(
-        &mut stream_b,
-        &[common::assurance_received_event_with(
-            now + 200_000,
-            anchor,
-            sender_peer_id,
-        )],
+        &mut nodes[0],
+        &[common::distributing_assurance_event(distributed_at, anchor)],
     )
     .await;
-
-    // Node C: another receiver
-    let mut stream_c = connect_test_node(port, 3, &telemetry).await;
-    send_events(
-        &mut stream_c,
-        &[common::assurance_received_event_with(
-            now + 250_000,
-            anchor,
-            sender_peer_id,
-        )],
-    )
-    .await;
-
-    // Step 3: send DistributingAssurance AFTER receivers (pending buffer resolves)
-    // Node A: sender — distributes assurance
-    let mut stream_a = connect_test_node(port, 1, &telemetry).await;
-    send_events(
-        &mut stream_a,
-        &[common::distributing_assurance_event(now + 100_000, anchor)],
-    )
-    .await;
-
     common::flush_all(&telemetry).await;
 
-    // Test overview endpoint
     let path = format!("/api/grafana/assurance-convergence?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(
-        !arr.is_empty(),
-        "pending buffer path should still produce assurance convergence data"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([{
+            "anchor": hex::encode(anchor),
+            "slot": slot,
+            "slot_timestamp": json_time(slot_start(slot)),
+            "sender_count": 1,
+            "receiver_count": 3,
+            "p50_ms": 150,
+            "p75_ms": 250,
+            "p95_ms": 250,
+            "p99_ms": 250,
+            "p100_ms": 250,
+            "dist_start_p50_ms": 0,
+            "dist_start_p95_ms": 0,
+            "dist_start_p99_ms": 0,
+            "dist_start_p100_ms": 0,
+            "first_distributed_at": json_time(distributed_at),
+            "last_distributed_at": json_time(distributed_at),
+        }])
     );
 
-    // Find slot 600 (from the Importing event)
-    let slot600 = arr.iter().find(|r| r["slot"].as_i64() == Some(600));
-    assert!(
-        slot600.is_some(),
-        "expected assurance convergence data for slot 600"
-    );
-    let row = slot600.unwrap();
-    assert!(
-        row["sender_count"].as_i64().unwrap_or(0) >= 1,
-        "expected sender_count >= 1"
-    );
-    assert!(row["p50_ms"].is_number(), "expected p50_ms");
-
-    // Test senders endpoint — should find the sender
     let path = format!(
         "/api/grafana/assurance-convergence/senders?{}",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(
-        !arr.is_empty(),
-        "senders endpoint should have data from pending buffer resolution"
-    );
-    let row = &arr[0];
-    assert!(
-        row["node_count"].as_i64().unwrap_or(0) >= 2,
-        "expected node_count >= 2 (two receivers)"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([assurance_sender_row(slot, 1, 1000, 150, 250)])
     );
 }
 
@@ -4225,180 +4377,344 @@ async fn test_grafana_validator_profiling_failures_only_node() {
 // DA Latency: Bundle Reconstruction
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Auditor 1 recovers one audit's bundle from shards and fetches another
+/// audit's whole bundle from guarantor 4. Shard requests to assurers 2 and 3
+/// take 30 and 60 ms (they serve them in 12 and 45 ms), the one to validator 5,
+/// which does not report, fails after 400 ms; reconstruction takes 7 ms, 417 ms
+/// after the first shard request. The whole bundle takes 160 ms, 147 ms of it
+/// on the guarantor. Every latency is reported as the upper edge of its
+/// histogram bucket; the failed request counts in shard_req and in failed_count.
+/// The audit ids are arbitrary: the auditing event they refer to is not part of
+/// the protocol version the server decodes.
 #[tokio::test]
 async fn test_grafana_bundle_latency() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let now = common::now_jce_micros();
-    let assurer_peer = [0x55; 32];
-    let audit_id = 42u64;
-
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    // Shard request 1: 10ms delay
-    send_events(
-        &mut stream,
+    let start = rotation_start(1);
+    let at = |offset: u64| start + millis(offset);
+    let (shards_audit, whole_bundle_audit) = (7, 8);
+    let erasure_root = [0xE1; 32];
+    let mut auditor = connect_test_node(port, 1, &telemetry).await;
+    let shard_requests = send_events(
+        &mut auditor,
         &[
-            common::sending_bundle_shard_request_event(now, audit_id, assurer_peer, 0), // event_id=0
+            common::sending_bundle_shard_request_event(at(0), shards_audit, [2; 32], 2),
+            common::sending_bundle_shard_request_event(at(1), shards_audit, [3; 32], 3),
+            common::sending_bundle_shard_request_event(at(2), shards_audit, [5; 32], 5),
         ],
     )
     .await;
+    let sent = |offset, request_id| Event::BundleShardRequestSent {
+        timestamp: at(offset),
+        request_id,
+    };
     send_events(
-        &mut stream,
+        &mut auditor,
         &[
-            common::bundle_shard_transferred_event(now + 10_000, 0), // +10ms
-        ],
-    )
-    .await;
-
-    // Shard request 2: 50ms delay
-    send_events(
-        &mut stream,
-        &[
-            common::sending_bundle_shard_request_event(now + 100_000, audit_id, assurer_peer, 1), // event_id=2
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream,
-        &[
-            common::bundle_shard_transferred_event(now + 150_000, 2), // +50ms
-        ],
-    )
-    .await;
-
-    // Reconstruction: 5ms CPU
-    send_events(
-        &mut stream,
-        &[
+            sent(3, shard_requests[0]),
+            sent(4, shard_requests[1]),
+            sent(5, shard_requests[2]),
+            common::bundle_shard_transferred_event(at(30), shard_requests[0]),
+            common::bundle_shard_transferred_event(at(61), shard_requests[1]),
+            Event::BundleShardRequestFailed {
+                timestamp: at(402),
+                request_id: shard_requests[2],
+                reason: BoundedString::new("timeout").unwrap(),
+            },
             common::reconstructing_bundle_event(
-                now + 200_000,
-                audit_id,
+                at(410),
+                shards_audit,
                 ReconstructionKind::NonTrivial,
-            ), // event_id=4
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream,
-        &[
-            common::bundle_reconstructed_event(now + 205_000, audit_id), // +5ms reconstruction, completes e2e too
+            ),
+            common::bundle_reconstructed_event(at(417), shards_audit),
         ],
     )
     .await;
 
+    let mut assurers = Vec::new();
+    for (assurer, received_at, transferred_at) in [(2, 4, 16), (3, 5, 50)] {
+        let mut node = connect_test_node(port, assurer, &telemetry).await;
+        let request_id = send_events(
+            &mut node,
+            &[Event::ReceivingBundleShardRequest {
+                timestamp: at(received_at),
+                auditor: [1; 32],
+            }],
+        )
+        .await[0];
+        send_events(
+            &mut node,
+            &[
+                Event::BundleShardRequestReceived {
+                    timestamp: at(received_at + 1),
+                    request_id,
+                    erasure_root,
+                    shard: u16::from(assurer),
+                },
+                common::bundle_shard_transferred_event(at(transferred_at), request_id),
+            ],
+        )
+        .await;
+        assurers.push(node);
+    }
+
+    let bundle_request = send_events(
+        &mut auditor,
+        &[Event::SendingBundleRequest {
+            timestamp: at(1000),
+            audit_id: whole_bundle_audit,
+            guarantor: [4; 32],
+        }],
+    )
+    .await[0];
+    send_events(
+        &mut auditor,
+        &[
+            Event::BundleRequestSent {
+                timestamp: at(1002),
+                request_id: bundle_request,
+            },
+            Event::BundleTransferred {
+                timestamp: at(1160),
+                request_id: bundle_request,
+            },
+        ],
+    )
+    .await;
+    let mut guarantor = connect_test_node(port, 4, &telemetry).await;
+    let request_id = send_events(
+        &mut guarantor,
+        &[Event::ReceivingBundleRequest {
+            timestamp: at(1003),
+            auditor: [1; 32],
+        }],
+    )
+    .await[0];
+    send_events(
+        &mut guarantor,
+        &[
+            Event::BundleRequestReceived {
+                timestamp: at(1004),
+                request_id,
+                erasure_root,
+            },
+            Event::BundleTransferred {
+                timestamp: at(1150),
+                request_id,
+            },
+        ],
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/bundle-latency?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json
-        .as_array()
-        .expect("bundle-latency should return an array");
-    assert!(!arr.is_empty(), "should have at least one time bucket");
-
-    // Check shard requestor samples >= 2
-    let total_shard_req: i64 = arr
-        .iter()
-        .map(|r| r["shard_req_samples"].as_i64().unwrap_or(0))
-        .sum();
-    assert!(
-        total_shard_req >= 2,
-        "expected shard_req_samples >= 2, got {}",
-        total_shard_req
+    assert_eq!(
+        single_bucket(&get_json(&server, &path).await),
+        json!({
+            "shard_req_p50": 75,
+            "shard_req_p95": 500,
+            "shard_req_p99": 500,
+            "shard_req_samples": 3,
+            "shard_resp_p50": 15,
+            "shard_resp_p95": 50,
+            "shard_resp_p99": 50,
+            "shard_resp_samples": 2,
+            "full_req_p50": 250,
+            "full_req_p95": 250,
+            "full_req_p99": 250,
+            "full_req_samples": 1,
+            "full_resp_p50": 150,
+            "full_resp_p95": 150,
+            "full_resp_p99": 150,
+            "full_resp_samples": 1,
+            "reconstruct_p50": 10,
+            "reconstruct_p95": 10,
+            "reconstruct_p99": 10,
+            "reconstruct_samples": 1,
+            "e2e_p50": 500,
+            "e2e_p95": 500,
+            "e2e_p99": 500,
+            "e2e_p100": 500,
+            "e2e_samples": 1,
+            "failed_count": 1,
+        })
     );
-
-    // Check reconstruction samples >= 1
-    let total_reconstruct: i64 = arr
-        .iter()
-        .map(|r| r["reconstruct_samples"].as_i64().unwrap_or(0))
-        .sum();
-    assert!(
-        total_reconstruct >= 1,
-        "expected reconstruct_samples >= 1, got {}",
-        total_reconstruct
-    );
-
-    // Check e2e samples >= 1
-    let total_e2e: i64 = arr
-        .iter()
-        .map(|r| r["e2e_samples"].as_i64().unwrap_or(0))
-        .sum();
-    assert!(
-        total_e2e >= 1,
-        "expected e2e_samples >= 1, got {}",
-        total_e2e
-    );
-
-    // p50 should be a reasonable number
-    let row = &arr[0];
-    if let Some(p50) = row["shard_req_p50"].as_i64() {
-        assert!(
-            p50 > 0 && p50 < 1000,
-            "expected shard_req_p50 in range (0-1000ms), got {}",
-            p50
-        );
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DA Latency: Segment Fetching
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Guarantor 1 fetches the import segments of a submitted work package: shards
+/// of segment 0 from assurers 2 (40 ms, served in 25 ms) and 3 (fails after
+/// 250 ms), reconstruction in 8 ms, and segment 1 whole from the previous
+/// guarantor 4 (120 ms, served in 90 ms). Every latency is reported as the
+/// upper edge of its histogram bucket; the failed request counts in shard_req
+/// and in failed_count.
 #[tokio::test]
 async fn test_grafana_segment_latency() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let now = common::now_jce_micros();
-    let assurer_peer = [0x66; 32];
-    let submission_id = 99u64;
-
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    // Segment shard request: 20ms delay
-    send_events(
-        &mut stream,
-        &[
-            common::sending_segment_shard_request_event(now, submission_id, assurer_peer), // event_id=0
-        ],
+    let start = rotation_start(1);
+    let at = |offset: u64| start + millis(offset);
+    let mut guarantor = connect_test_node(port, 1, &telemetry).await;
+    let submission_id = send_events(
+        &mut guarantor,
+        &[common::wp_submission_event(at(0), BUILDER)],
+    )
+    .await[0];
+    let shard_request = |offset, assurer: u8| Event::SendingSegmentShardRequest {
+        timestamp: at(offset),
+        submission_id,
+        assurer: [assurer; 32],
+        proofs: false,
+        shards: vec![(0, u16::from(assurer))],
+    };
+    let shard_requests = send_events(
+        &mut guarantor,
+        &[shard_request(10, 2), shard_request(11, 3)],
     )
     .await;
     send_events(
-        &mut stream,
+        &mut guarantor,
         &[
-            common::segment_shards_transferred_event(now + 20_000, 0), // +20ms
+            Event::SegmentShardRequestSent {
+                timestamp: at(12),
+                request_id: shard_requests[0],
+            },
+            Event::SegmentShardRequestSent {
+                timestamp: at(13),
+                request_id: shard_requests[1],
+            },
+            common::segment_shards_transferred_event(at(50), shard_requests[0]),
+            Event::SegmentShardRequestFailed {
+                timestamp: at(261),
+                request_id: shard_requests[1],
+                reason: BoundedString::new("timeout").unwrap(),
+            },
+        ],
+    )
+    .await;
+    let reconstructing_id = send_events(
+        &mut guarantor,
+        &[Event::ReconstructingSegments {
+            timestamp: at(300),
+            submission_id,
+            segments: vec![0],
+            kind: ReconstructionKind::NonTrivial,
+        }],
+    )
+    .await[0];
+    let segment_request = send_events(
+        &mut guarantor,
+        &[
+            Event::SegmentsReconstructed {
+                timestamp: at(308),
+                reconstructing_id,
+            },
+            Event::SendingSegmentRequest {
+                timestamp: at(400),
+                submission_id,
+                prev_guarantor: [4; 32],
+                segments: vec![1],
+            },
+        ],
+    )
+    .await[1];
+    send_events(
+        &mut guarantor,
+        &[
+            Event::SegmentRequestSent {
+                timestamp: at(401),
+                request_id: segment_request,
+            },
+            Event::SegmentsTransferred {
+                timestamp: at(520),
+                request_id: segment_request,
+            },
         ],
     )
     .await;
 
+    let mut assurer = connect_test_node(port, 2, &telemetry).await;
+    let request_id = send_events(
+        &mut assurer,
+        &[Event::ReceivingSegmentShardRequest {
+            timestamp: at(14),
+            sender: [1; 32],
+            proofs: false,
+        }],
+    )
+    .await[0];
+    send_events(
+        &mut assurer,
+        &[
+            Event::SegmentShardRequestReceived {
+                timestamp: at(15),
+                request_id,
+                num: 1,
+            },
+            common::segment_shards_transferred_event(at(39), request_id),
+        ],
+    )
+    .await;
+
+    let mut previous_guarantor = connect_test_node(port, 4, &telemetry).await;
+    let request_id = send_events(
+        &mut previous_guarantor,
+        &[Event::ReceivingSegmentRequest {
+            timestamp: at(402),
+            guarantor: [1; 32],
+        }],
+    )
+    .await[0];
+    send_events(
+        &mut previous_guarantor,
+        &[
+            Event::SegmentRequestReceived {
+                timestamp: at(403),
+                request_id,
+                num: 1,
+            },
+            Event::SegmentsTransferred {
+                timestamp: at(492),
+                request_id,
+            },
+        ],
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/segment-latency?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json
-        .as_array()
-        .expect("segment-latency should return an array");
-    assert!(!arr.is_empty(), "should have at least one time bucket");
-
-    let total_shard_req: i64 = arr
-        .iter()
-        .map(|r| r["shard_req_samples"].as_i64().unwrap_or(0))
-        .sum();
-    assert!(
-        total_shard_req >= 1,
-        "expected shard_req_samples >= 1, got {}",
-        total_shard_req
+    assert_eq!(
+        single_bucket(&get_json(&server, &path).await),
+        json!({
+            "shard_req_p50": 50,
+            "shard_req_p95": 500,
+            "shard_req_p99": 500,
+            "shard_req_samples": 2,
+            "shard_resp_p50": 30,
+            "shard_resp_p95": 30,
+            "shard_resp_p99": 30,
+            "shard_resp_samples": 1,
+            "full_req_p50": 150,
+            "full_req_p95": 150,
+            "full_req_p99": 150,
+            "full_req_samples": 1,
+            "full_resp_p50": 100,
+            "full_resp_p95": 100,
+            "full_resp_p99": 100,
+            "full_resp_samples": 1,
+            "reconstruct_p50": 10,
+            "reconstruct_p95": 10,
+            "reconstruct_p99": 10,
+            "reconstruct_samples": 1,
+            "failed_count": 1,
+        })
     );
 }
 
@@ -4406,54 +4722,108 @@ async fn test_grafana_segment_latency() {
 // DA Latency: Preimage Transfer
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Node `requestor_id` asks node 2 (`responder`) for the preimage `hash`
+/// `requested_at` ms into the last rotation and receives it at `transferred_at`;
+/// node 2 takes the request in one ms later and finishes serving it at `served_at`.
+async fn send_preimage_transfer(
+    requestor: &mut TestNode,
+    responder: &mut TestNode,
+    requestor_id: u8,
+    hash: [u8; 32],
+    [requested_at, served_at, transferred_at]: [u64; 3],
+) {
+    let at = |offset: u64| rotation_start(1) + millis(offset);
+    let request_id = send_events(
+        requestor,
+        &[common::sending_preimage_request_event(
+            at(requested_at),
+            [2; 32],
+            hash,
+        )],
+    )
+    .await[0];
+    let responder_id = send_events(
+        responder,
+        &[Event::ReceivingPreimageRequest {
+            timestamp: at(requested_at + 1),
+            sender: [requestor_id; 32],
+        }],
+    )
+    .await[0];
+    send_events(
+        responder,
+        &[
+            Event::PreimageRequestReceived {
+                timestamp: at(requested_at + 2),
+                request_id: responder_id,
+                hash,
+            },
+            common::preimage_transferred_event(at(served_at), responder_id, 4096),
+        ],
+    )
+    .await;
+    send_events(
+        requestor,
+        &[
+            Event::PreimageRequestSent {
+                timestamp: at(requested_at + 1),
+                request_id,
+            },
+            common::preimage_transferred_event(at(transferred_at), request_id, 4096),
+        ],
+    )
+    .await;
+}
+
+/// Nodes 1 and 3 fetch preimages from node 2 in 15 and 70 ms (served in 4 and
+/// 9 ms); node 1's request to validator 4, which does not report, fails after
+/// 300 ms. Every latency is reported as the upper edge of its histogram bucket;
+/// the failed request counts in req and in failed_count.
 #[tokio::test]
 async fn test_grafana_preimage_latency() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let now = common::now_jce_micros();
-    let recipient = [0x77; 32];
-    let hash = [0xAA; 32];
-
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    // Preimage request: 15ms delay
+    let at = |offset: u64| rotation_start(1) + millis(offset);
+    let mut node_1 = connect_test_node(port, 1, &telemetry).await;
+    let mut node_2 = connect_test_node(port, 2, &telemetry).await;
+    let mut node_3 = connect_test_node(port, 3, &telemetry).await;
+    send_preimage_transfer(&mut node_1, &mut node_2, 1, [0xA1; 32], [0, 5, 15]).await;
+    send_preimage_transfer(&mut node_3, &mut node_2, 3, [0xA1; 32], [20, 30, 90]).await;
+    let failing_request = send_events(
+        &mut node_1,
+        &[common::sending_preimage_request_event(
+            at(100),
+            [4; 32],
+            [0xA2; 32],
+        )],
+    )
+    .await[0];
     send_events(
-        &mut stream,
-        &[
-            common::sending_preimage_request_event(now, recipient, hash), // event_id=0
-        ],
+        &mut node_1,
+        &[Event::PreimageRequestFailed {
+            timestamp: at(400),
+            request_id: failing_request,
+            reason: BoundedString::new("timeout").unwrap(),
+        }],
     )
     .await;
-    send_events(
-        &mut stream,
-        &[
-            common::preimage_transferred_event(now + 15_000, 0, 4096), // +15ms
-        ],
-    )
-    .await;
-
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/preimage-latency?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json
-        .as_array()
-        .expect("preimage-latency should return an array");
-    assert!(!arr.is_empty(), "should have at least one time bucket");
-
-    let total_req: i64 = arr
-        .iter()
-        .map(|r| r["req_samples"].as_i64().unwrap_or(0))
-        .sum();
-    assert!(
-        total_req >= 1,
-        "expected req_samples >= 1, got {}",
-        total_req
+    assert_eq!(
+        single_bucket(&get_json(&server, &path).await),
+        json!({
+            "req_p50": 75,
+            "req_p95": 500,
+            "req_p99": 500,
+            "req_samples": 3,
+            "resp_p50": 5,
+            "resp_p95": 10,
+            "resp_p99": 10,
+            "resp_samples": 2,
+            "failed_count": 1,
+        })
     );
 }
