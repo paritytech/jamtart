@@ -427,30 +427,35 @@ async fn send_guarantees_on_two_cores(
     vec![guarantor, validator]
 }
 
-/// Guarantor 1 on core 3 takes work package 1 through distribution and sees
-/// work package 2, submitted a slot later, fail before authorization;
-/// guarantor 2 on core 5 refines work package 3. Returns the nodes and when
-/// work packages 1 and 3 were submitted.
+/// Connects guarantors 1 and 2 and sends `send_two_core_work_packages`.
+/// Returns the nodes and when work packages 1 and 3 were submitted.
 async fn send_work_packages_on_two_cores(
     port: u16,
     telemetry: &Arc<TelemetryServer>,
 ) -> (Vec<TestNode>, u64) {
+    let mut nodes = vec![
+        connect_test_node(port, 1, telemetry).await,
+        connect_test_node(port, 2, telemetry).await,
+    ];
+    let submitted_at = send_two_core_work_packages(&mut nodes).await;
+    (nodes, submitted_at)
+}
+
+/// Guarantor 1 on core 3 takes work package 1 through distribution and sees
+/// work package 2, submitted a slot later, fail before authorization;
+/// guarantor 2 on core 5 refines work package 3. Returns when work packages 1
+/// and 3 were submitted.
+async fn send_two_core_work_packages(nodes: &mut [TestNode]) -> u64 {
     let submitted_at = rotation_start(1);
-    let mut guarantor_3 = connect_test_node(port, 1, telemetry).await;
-    let mut guarantor_5 = connect_test_node(port, 2, telemetry).await;
-    send_work_package(
-        &mut guarantor_3,
-        submitted_at,
-        3,
-        wp_hash(1),
-        Stage::Distributed,
-    )
-    .await;
+    let [guarantor_3, guarantor_5] = nodes else {
+        panic!("expected guarantors 1 and 2");
+    };
+    send_work_package(guarantor_3, submitted_at, 3, wp_hash(1), Stage::Distributed).await;
     let failing_at = submitted_at + SLOT_MICROS;
     let submission_id =
-        send_work_package(&mut guarantor_3, failing_at, 3, wp_hash(2), Stage::Received).await;
+        send_work_package(guarantor_3, failing_at, 3, wp_hash(2), Stage::Received).await;
     send_events(
-        &mut guarantor_3,
+        guarantor_3,
         &[common::wp_failed_event_with_reason(
             stage_at(failing_at, Stage::Authorized),
             submission_id,
@@ -458,15 +463,8 @@ async fn send_work_packages_on_two_cores(
         )],
     )
     .await;
-    send_work_package(
-        &mut guarantor_5,
-        submitted_at,
-        5,
-        wp_hash(3),
-        Stage::Refined,
-    )
-    .await;
-    (vec![guarantor_3, guarantor_5], submitted_at)
+    send_work_package(guarantor_5, submitted_at, 5, wp_hash(3), Stage::Refined).await;
+    submitted_at
 }
 
 /// The `recent_work_packages` row of a work package submitted at
@@ -983,67 +981,34 @@ async fn test_grafana_node_stats_aggregate_and_filter() {
 // Group 6: Blocks contents (from Authored events)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Each authored block is one row with its author and the contents of its
+/// outline, at the slot of the Authoring event the Authored refers to; the
+/// node importing the block adds no row.
 #[tokio::test]
 async fn test_grafana_blocks_contents_from_authored() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Authoring is the first event → event_id = 0.
-    // Authored references authoring_id = 0 so the enricher propagates the slot.
-    let events = vec![
-        common::authoring_event(ts, 200),     // event_id = 0, slot = 200
-        common::authored_event(ts + 1000, 0), // authoring_id = 0 → inherits slot 200
+    let mut nodes = vec![
+        connect_test_node(port, 1, &telemetry).await,
+        connect_test_node(port, 2, &telemetry).await,
     ];
-    send_events(&mut stream, &events).await;
+    let slot = slot_at(rotation_start(1));
+    send_block(&mut nodes, 1, slot).await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/blocks/contents?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json
-        .as_array()
-        .expect("blocks/contents should return an array");
-
-    assert!(
-        !arr.is_empty(),
-        "blocks/contents should return rows after Authoring→Authored"
-    );
-
-    let row = &arr[0];
-    assert_eq!(row["slot"].as_i64(), Some(200), "slot should be 200");
     assert_eq!(
-        row["num_guarantees"].as_i64(),
-        Some(3),
-        "num_guarantees should be 3"
-    );
-    assert_eq!(
-        row["num_assurances"].as_i64(),
-        Some(2),
-        "num_assurances should be 2"
-    );
-    assert_eq!(
-        row["num_preimages"].as_i64(),
-        Some(1),
-        "num_preimages should be 1"
-    );
-    assert_eq!(
-        row["num_tickets"].as_i64(),
-        Some(2),
-        "num_tickets should be 2"
-    );
-    assert_eq!(
-        row["num_disputes"].as_i64(),
-        Some(0),
-        "num_disputes should be 0"
-    );
-    assert_eq!(
-        row["extrinsic_size"].as_i64(),
-        Some(2048),
-        "extrinsic_size should be 2048"
+        get_json(&server, &path).await,
+        json!([{
+            "slot": slot,
+            "timestamp": json_time(slot_start(slot) + millis(400)),
+            "node_id": common::node_id_hex(1),
+            "num_guarantees": 3,
+            "num_assurances": 2,
+            "num_preimages": 1,
+            "num_tickets": 2,
+            "num_disputes": 0,
+            "extrinsic_size": 2048,
+        }])
     );
 }
 
@@ -1373,11 +1338,15 @@ async fn test_grafana_db_stats_structure() {
 
 /// The headline counters count the range's guarantees, failures and work
 /// package receptions; `slot_events` is the busiest minute of authoring (3 by
-/// node 2), not the total of 5 blocks.
+/// node 2), not the total of 5 blocks. The blocks come a minute or two before
+/// the work packages.
 #[tokio::test]
 async fn test_grafana_stats_basic() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let (mut nodes, _submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
+    let mut nodes = vec![
+        connect_test_node(port, 1, &telemetry).await,
+        connect_test_node(port, 2, &telemetry).await,
+    ];
     let minute_start = slot_at(rotation_start(2));
     for (author, slot) in [
         (1, minute_start - 2),
@@ -1388,6 +1357,7 @@ async fn test_grafana_stats_basic() {
     ] {
         send_block(&mut nodes, author, slot).await;
     }
+    send_two_core_work_packages(&mut nodes).await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/stats?{}", time_range_params());
@@ -2718,65 +2688,39 @@ async fn test_wp_hash_mapped_counted_and_attributed_to_core() {
 // WP Funnel Timeseries
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A work package that went through every guarantor stage counts once in each
+/// stage of its bucket and not as failed.
 #[tokio::test]
 async fn test_grafana_wp_funnel_timeseries() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let now = common::now_jce_micros();
-    let sid: u64 = 6000;
-    let events = vec![
-        common::wp_received_event(now, sid, 3),
-        common::authorized_event(now + 100_000, sid),
-        common::refined_event(now + 200_000, sid),
-        common::work_report_built_event(now + 300_000, sid),
-        common::guarantee_built_event(now + 400_000, sid),
-        common::guarantees_distributed_event(now + 500_000, sid),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_work_package(
+        &mut node,
+        rotation_start(1),
+        3,
+        wp_hash(1),
+        Stage::Distributed,
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/wp-funnel-timeseries?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "should have at least one bucket with data");
-
-    let data_row = &arr[0];
-    assert!(data_row["ts"].is_string(), "missing ts");
-    assert_eq!(data_row["total"].as_i64(), Some(1), "expected total=1");
     assert_eq!(
-        data_row["received"].as_i64(),
-        Some(1),
-        "expected received=1"
+        single_bucket(&get_json(&server, &path).await),
+        json!({
+            "total": 1,
+            "received": 1,
+            "authorized": 1,
+            "refined": 1,
+            "report_built": 1,
+            "guarantee_built": 1,
+            "distributed": 1,
+            "failed": 0,
+        })
     );
-    assert_eq!(
-        data_row["authorized"].as_i64(),
-        Some(1),
-        "expected authorized=1"
-    );
-    assert_eq!(data_row["refined"].as_i64(), Some(1), "expected refined=1");
-    assert_eq!(
-        data_row["report_built"].as_i64(),
-        Some(1),
-        "expected report_built=1"
-    );
-    assert_eq!(
-        data_row["guarantee_built"].as_i64(),
-        Some(1),
-        "expected guarantee_built=1"
-    );
-    assert_eq!(
-        data_row["distributed"].as_i64(),
-        Some(1),
-        "expected distributed=1"
-    );
-    assert_eq!(data_row["failed"].as_i64(), Some(0), "expected failed=0");
 }
 
 /// The funnel timeseries core filter counts only that core's work packages.
@@ -5272,7 +5216,6 @@ async fn test_grafana_bundle_latency() {
     let start = rotation_start(1);
     let at = |offset: u64| start + millis(offset);
     let (shards_audit, whole_bundle_audit) = (7, 8);
-    let erasure_root = [0xE1; 32];
     let mut auditor = connect_test_node(port, 1, &telemetry).await;
     let shard_requests = send_events(
         &mut auditor,
@@ -5327,7 +5270,7 @@ async fn test_grafana_bundle_latency() {
                 Event::BundleShardRequestReceived {
                     timestamp: at(received_at + 1),
                     request_id,
-                    erasure_root,
+                    erasure_root: ERASURE_ROOT_1,
                     shard: u16::from(assurer),
                 },
                 common::bundle_shard_transferred_event(at(transferred_at), request_id),
@@ -5375,7 +5318,7 @@ async fn test_grafana_bundle_latency() {
             Event::BundleRequestReceived {
                 timestamp: at(1004),
                 request_id,
-                erasure_root,
+                erasure_root: ERASURE_ROOT_2,
             },
             Event::BundleTransferred {
                 timestamp: at(1150),

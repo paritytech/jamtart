@@ -354,13 +354,14 @@ pub fn finalized_block_event(ts: u64, slot: u32) -> Event {
     }
 }
 
-/// Construct an Authoring event (event_type=40) with the given slot.
+/// Construct an Authoring event (event_type=40) with the given slot, on top
+/// of the block of the slot before.
 #[allow(dead_code)]
 pub fn authoring_event(ts: u64, slot: u32) -> Event {
     Event::Authoring {
         timestamp: ts,
         slot,
-        parent: [0u8; 32],
+        parent: block_hash(slot - 1),
     }
 }
 
