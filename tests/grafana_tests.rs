@@ -9,10 +9,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use tart_backend::api::{create_api_router, ApiState};
 use tart_backend::events::Event;
+use tart_backend::feature_flags::FeatureFlags;
+use tart_backend::metrics_tracker::{self, MetricsTracker};
 use tart_backend::types::*;
 use tart_backend::{EventStore, TelemetryServer};
 
 async fn setup_test_api() -> (TestServer, Arc<TelemetryServer>, u16, Arc<EventStore>) {
+    setup_test_api_with_tracker(None).await
+}
+
+/// Like `setup_test_api`, with `metrics_tracker` following the live chain.
+async fn setup_test_api_with_tracker(
+    metrics_tracker: Option<Arc<MetricsTracker>>,
+) -> (TestServer, Arc<TelemetryServer>, u16, Arc<EventStore>) {
     let database_url = common::test_database_url();
 
     let store = Arc::new(
@@ -26,10 +35,22 @@ async fn setup_test_api() -> (TestServer, Arc<TelemetryServer>, u16, Arc<EventSt
         .await
         .expect("Failed to cleanup test data");
 
+    let metrics_sender = metrics_tracker.as_ref().map(|tracker| {
+        let (sender, receiver) = tokio::sync::mpsc::channel(50_000);
+        tokio::spawn(metrics_tracker::run(Arc::clone(tracker), receiver));
+        sender
+    });
     let telemetry_server = Arc::new(
-        TelemetryServer::with_options("127.0.0.1:0", Some(Arc::clone(&store)), true, 0)
-            .await
-            .unwrap(),
+        TelemetryServer::with_options_and_metrics(
+            "127.0.0.1:0",
+            Some(Arc::clone(&store)),
+            true,
+            0,
+            metrics_sender,
+            FeatureFlags::default(),
+        )
+        .await
+        .unwrap(),
     );
     let telemetry_port = telemetry_server.local_addr().unwrap().port();
 
@@ -50,7 +71,7 @@ async fn setup_test_api() -> (TestServer, Arc<TelemetryServer>, u16, Arc<EventSt
         cache: Arc::new(tart_backend::cache::TtlCache::new(
             std::time::Duration::ZERO,
         )),
-        metrics_tracker: None,
+        metrics_tracker,
     };
 
     let app = create_api_router(api_state);
@@ -4768,6 +4789,53 @@ async fn test_grafana_blocks_summary() {
     assert_eq!(
         json["authoring_by_node"],
         json!([{"node_id": common::node_id_hex(1), "blocks_authored": 1}])
+    );
+}
+
+/// The chain state is the highest best and finalized slot any node reported,
+/// even when other nodes lag behind; without live tracking it is unknown.
+#[tokio::test]
+async fn test_grafana_blocks_summary_chain() {
+    let tracker = Arc::new(MetricsTracker::new());
+    let (server, telemetry, port, _store) =
+        setup_test_api_with_tracker(Some(Arc::clone(&tracker))).await;
+    let mut nodes = vec![
+        connect_test_node(port, 1, &telemetry).await,
+        connect_test_node(port, 2, &telemetry).await,
+    ];
+    let best_slot = slot_at(rotation_start(1)) + 3;
+    send_block(&mut nodes, 1, best_slot).await;
+    for (node, best, finalized) in [
+        (0, best_slot, best_slot - 2),
+        (1, best_slot - 1, best_slot - 3),
+    ] {
+        let changed_at = slot_start(best_slot) + millis(950);
+        let events = [
+            common::best_block_event_with_hash(changed_at, best, common::block_hash(best)),
+            common::finalized_block_event_with_hash(
+                changed_at + millis(1),
+                finalized,
+                common::block_hash(finalized),
+            ),
+        ];
+        send_events(&mut nodes[node], &events).await;
+    }
+    common::within_10s(tracker.wait_for_events(7), || {
+        "metrics tracker did not see 7 events".to_string()
+    })
+    .await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/blocks/summary?{}", time_range_params());
+    assert_eq!(
+        get_json(&server, &path).await["chain"],
+        json!({ "best_slot": best_slot, "finalized_slot": best_slot - 2 })
+    );
+
+    let (untracked_server, _telemetry, _port, _store) = setup_test_api().await;
+    assert_eq!(
+        get_json(&untracked_server, &path).await["chain"],
+        json!({ "best_slot": null, "finalized_slot": null })
     );
 }
 
