@@ -981,6 +981,49 @@ async fn test_grafana_timeseries_group_by_core() {
     assert_eq!(counts_by(&json, "core"), BTreeMap::from([(3, 3), (5, 2)]));
 }
 
+/// A core filter narrows the per-core grouping to that core.
+#[tokio::test]
+#[ignore = "bug: timeseries core filter ignored when group_by=core"]
+async fn test_grafana_timeseries_group_by_core_with_core_filter() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let mut core_3_guarantor = connect_test_node(port, 1, &telemetry).await;
+    let mut core_5_guarantor = connect_test_node(port, 2, &telemetry).await;
+    let rotation = rotation_start(1);
+    receive_work_packages(&mut core_3_guarantor, rotation, 3, &[1, 2, 3]).await;
+    receive_work_packages(&mut core_5_guarantor, rotation, 5, &[4, 5]).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!(
+        "/api/grafana/timeseries?{}&interval=1m&group_by=core&core=3",
+        time_range_params()
+    );
+    let json = get_json(&server, &path).await;
+    assert_eq!(counts_by(&json, "core"), BTreeMap::from([(3, 3)]));
+}
+
+/// Grouped by node with a core filter, each node counts only its events on that core.
+#[tokio::test]
+#[ignore = "bug: timeseries group_by=node_id with core filter returns 500"]
+async fn test_grafana_timeseries_group_by_node_with_core_filter() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let mut core_3_guarantor = connect_test_node(port, 1, &telemetry).await;
+    let mut core_5_guarantor = connect_test_node(port, 2, &telemetry).await;
+    let rotation = rotation_start(1);
+    receive_work_packages(&mut core_3_guarantor, rotation, 3, &[1, 2]).await;
+    receive_work_packages(&mut core_5_guarantor, rotation, 5, &[3]).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!(
+        "/api/grafana/timeseries?{}&interval=1m&group_by=node_id&core=3",
+        time_range_params()
+    );
+    let json = get_json(&server, &path).await;
+    for row in json.as_array().unwrap() {
+        assert_eq!(row["node_id"], common::node_id_hex(1));
+    }
+    assert_eq!(sum_field(&json, "count"), 2);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Scenario C: Block convergence multi-node
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2877,6 +2920,27 @@ async fn test_grafana_guarantee_convergence_multi_core_slot_summary() {
     );
 }
 
+/// The work-package filter accepts a `0x`-prefixed hash like the other endpoints do.
+#[tokio::test]
+#[ignore = "bug: guarantee-convergence/detail ignores a 0x-prefixed wp_hash"]
+async fn test_grafana_guarantee_convergence_detail_wp_hash_with_0x_prefix() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_guarantees_in_one_slot(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!(
+        "/api/grafana/guarantee-convergence/detail?wp_hash=0x{}&{}",
+        hex::encode(wp_hash(1)),
+        time_range_params()
+    );
+    let filtered = get_json(&server, &path).await;
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(
+        filtered[0]["work_report_hash"],
+        hex::encode(report_hash(wp_hash(1)))
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Assurance Convergence — pending buffer path (receiver before sender)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3251,6 +3315,19 @@ async fn test_grafana_validators_cores() {
     assert_eq!(json.as_array().unwrap().len(), 1);
     assert_eq!(json[0]["node_id"], common::node_id_hex(1));
     assert_eq!(json[0]["guarantee_count"], 3);
+}
+
+/// `primary_core` is the core the node built the most guarantees for.
+#[tokio::test]
+#[ignore = "bug: validators/cores primary_core is the least active core, not the most active"]
+async fn test_grafana_validators_cores_primary_core_is_most_active() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_guarantees_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/validators/cores?{}", time_range_params());
+    let json = get_json(&server, &path).await;
+    assert_eq!(json[0]["primary_core"], 5);
 }
 
 /// Each component scores its success share: one of two received work packages
