@@ -699,6 +699,9 @@ impl EventStore {
                 DELETE FROM assurance_convergence_senders;
                 DELETE FROM da_node_stats;
                 DELETE FROM shard_latency_hist;
+                DELETE FROM bundle_latency_hist;
+                DELETE FROM segment_latency_hist;
+                DELETE FROM preimage_latency_hist;
                 DELETE FROM block_distribution_counts;
                 DELETE FROM ticket_counts;
                 DELETE FROM guarantee_sending_counts;
@@ -716,6 +719,8 @@ impl EventStore {
                 DELETE FROM onchain_core_stats;
                 DELETE FROM onchain_validator_stats;
                 DELETE FROM onchain_service_stats;
+                UPDATE onchain_finalization
+                    SET finalized_slot = DEFAULT, finalized_hash = DEFAULT, updated_at = DEFAULT;
             END $$
         "#,
         )
