@@ -349,6 +349,76 @@ async fn send_guarantees_on_two_cores(
     vec![guarantor, validator]
 }
 
+/// Guarantor 1 on core 3 takes work package 1 through distribution and sees
+/// work package 2, submitted a slot later, fail before authorization;
+/// guarantor 2 on core 5 refines work package 3. Returns the nodes and when
+/// work packages 1 and 3 were submitted.
+async fn send_work_packages_on_two_cores(
+    port: u16,
+    telemetry: &Arc<TelemetryServer>,
+) -> (Vec<TestNode>, u64) {
+    let submitted_at = rotation_start(1);
+    let mut guarantor_3 = connect_test_node(port, 1, telemetry).await;
+    let mut guarantor_5 = connect_test_node(port, 2, telemetry).await;
+    send_work_package(
+        &mut guarantor_3,
+        submitted_at,
+        3,
+        wp_hash(1),
+        Stage::Distributed,
+    )
+    .await;
+    let failing_at = submitted_at + SLOT_MICROS;
+    let submission_id =
+        send_work_package(&mut guarantor_3, failing_at, 3, wp_hash(2), Stage::Received).await;
+    send_events(
+        &mut guarantor_3,
+        &[common::wp_failed_event_with_reason(
+            stage_at(failing_at, Stage::Authorized),
+            submission_id,
+            "authorization failed",
+        )],
+    )
+    .await;
+    send_work_package(
+        &mut guarantor_5,
+        submitted_at,
+        5,
+        wp_hash(3),
+        Stage::Refined,
+    )
+    .await;
+    (vec![guarantor_3, guarantor_5], submitted_at)
+}
+
+/// The `recent_work_packages` row of a work package submitted at
+/// `submitted_at` whose only guarantor reported every stage up to `last`.
+fn wp_timeline(hash_id: u8, submitted_at: u64, last: Stage) -> Value {
+    let at = |stage: Stage| {
+        if stage <= last {
+            json_time(stage_at(submitted_at, stage))
+        } else {
+            Value::Null
+        }
+    };
+    json!({
+        "wp_hash": hex::encode(wp_hash(hash_id)),
+        "first_seen": at(Stage::Received),
+        "last_updated": at(last),
+        "stage": last as u8,
+        "received_by": 1,
+        "guaranteed_by": u8::from(last >= Stage::GuaranteeBuilt),
+        "service_ids": ["0x0000000a", "0x00000014"],
+        "received_at": at(Stage::Received),
+        "authorized_at": at(Stage::Authorized),
+        "refined_at": at(Stage::Refined),
+        "report_built_at": at(Stage::ReportBuilt),
+        "guarantee_built_at": at(Stage::GuaranteeBuilt),
+        "distributed_at": at(Stage::Distributed),
+        "failed_at": null,
+    })
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Group 1: Smoke tests — all 12 endpoints return 200 on empty DB
 // ─────────────────────────────────────────────────────────────────────────────
@@ -827,58 +897,32 @@ async fn test_grafana_stats_basic() {
 // Group 11: Cores
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Each core counts its guarantors' receptions, guarantees and failures, and
+/// its last activity is when its newest work package was first seen.
 #[tokio::test]
 async fn test_grafana_cores_summary() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Inject WPReceived on cores 3 and 5
-    let events = vec![
-        common::wp_received_event(ts, 8000, 3),
-        common::wp_received_event(ts + 1000, 8001, 3),
-        common::wp_received_event(ts + 2000, 8002, 5),
-    ];
-    send_events(&mut stream, &events).await;
+    let (_nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
+    let core_3 = json!({
+        "core": 3,
+        "work_packages": 2,
+        "guarantees": 1,
+        "failures": 1,
+        "last_activity": json_time(stage_at(submitted_at + SLOT_MICROS, Stage::Received)),
+    });
+    let core_5 = json!({
+        "core": 5,
+        "work_packages": 1,
+        "guarantees": 0,
+        "failures": 0,
+        "last_activity": json_time(stage_at(submitted_at, Stage::Received)),
+    });
     let path = format!("/api/grafana/cores?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("cores should return an array");
-
-    // Verify structure on returned entries
-    for entry in arr {
-        assert!(entry.get("core").is_some(), "entry missing core");
-        assert!(
-            entry.get("work_packages").is_some(),
-            "entry missing work_packages"
-        );
-        assert!(
-            entry.get("guarantees").is_some(),
-            "entry missing guarantees"
-        );
-        assert!(entry.get("failures").is_some(), "entry missing failures");
-    }
-
-    // Check that core 3 and core 5 have work_packages > 0
-    let core3 = arr.iter().find(|e| e["core"].as_i64() == Some(3));
-    let core5 = arr.iter().find(|e| e["core"].as_i64() == Some(5));
-
-    assert!(core3.is_some(), "expected entry for core 3");
-    assert!(core5.is_some(), "expected entry for core 5");
-
-    assert!(
-        core3.unwrap()["work_packages"].as_i64().unwrap_or(0) > 0,
-        "core 3 should have work_packages > 0"
-    );
-    assert!(
-        core5.unwrap()["work_packages"].as_i64().unwrap_or(0) > 0,
-        "core 5 should have work_packages > 0"
-    );
+    assert_eq!(get_json(&server, &path).await, json!([core_3, core_5]));
+    let path = format!("/api/grafana/cores?{}&core=5", time_range_params());
+    assert_eq!(get_json(&server, &path).await, json!([core_5]));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1256,33 +1300,33 @@ async fn test_grafana_node_stats_aggregate_and_filter() {
 // Scenario F: Cores detail mode
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A core's detail repeats its counters and lists its work packages newest
+/// first, each with the stages it reached; another core's work is left out.
 #[tokio::test]
-async fn test_grafana_cores_detail_mode() {
+async fn test_grafana_cores_detail() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let events = vec![
-        common::wp_received_event(ts, 2000, 3),
-        common::authorized_event(ts + 100_000, 2000),
-        common::wp_received_event(ts + 200_000, 2001, 3),
-        common::authorized_event(ts + 300_000, 2001),
-    ];
-    send_events(&mut stream, &events).await;
+    let (_nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
+    let failing_at = submitted_at + SLOT_MICROS;
+    let failed_at = json_time(stage_at(failing_at, Stage::Authorized));
+    let failed_wp = with_fields(
+        wp_timeline(2, failing_at, Stage::Received),
+        json!({ "last_updated": failed_at, "failed_at": failed_at }),
+    );
     let path = format!("/api/grafana/cores/3?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    // Core detail endpoint returns an object with recent_work_packages
-    assert!(json.is_object(), "core detail should return an object");
-    assert!(json.get("core").is_some(), "entry missing core");
-    assert!(
-        json.get("recent_work_packages").is_some(),
-        "detail mode should include recent_work_packages"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "core": 3,
+            "work_packages": 2,
+            "guarantees": 1,
+            "failures": 1,
+            "recent_work_packages": [
+                failed_wp,
+                wp_timeline(1, submitted_at, Stage::Distributed),
+            ],
+        })
     );
 }
 
@@ -3830,31 +3874,6 @@ async fn test_grafana_events_no_event_types_returns_all() {
     );
 }
 
-#[tokio::test]
-async fn test_grafana_cores_last_activity() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    // WP on core 3 — should produce last_activity
-    send_events(&mut stream, &[common::wp_received_event(ts, 10400, 3)]).await;
-    common::flush_all(&telemetry).await;
-
-    let path = format!("/api/grafana/cores?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    // Find core 3
-    let core3 = arr.iter().find(|c| c["core"].as_i64() == Some(3));
-    assert!(core3.is_some(), "core 3 should exist");
-    assert!(
-        core3.unwrap()["last_activity"].is_string(),
-        "core 3 should have last_activity"
-    );
-}
-
 /// The batch lookup returns exactly the requested work packages it knows,
 /// newest first, and skips unknown hashes.
 #[tokio::test]
@@ -3877,35 +3896,65 @@ async fn test_grafana_wp_batch() {
     assert_eq!(returned, [hex::encode(wp_hash(3)), hex::encode(wp_hash(1))]);
 }
 
+/// A core's validators are the nodes that built guarantees for it, busiest
+/// first: guarantees node 1 built for another core in a later rotation and the
+/// guarantees node 3 only received do not count.
 #[tokio::test]
 async fn test_grafana_core_validators() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    // Create guarantee activity on core 5 to populate guarantee_convergence
-    send_events(
-        &mut stream,
-        &[
-            common::wp_received_event(ts, 10600, 5),
-            common::guarantee_built_event_with_hash(ts + 1000, 10600, [0xAB; 32], 70),
-            common::guarantee_received_event(ts + 2000, 70, [0xAB; 32]),
-        ],
-    )
-    .await;
+    let mut guarantor_1 = connect_test_node(port, 1, &telemetry).await;
+    let mut guarantor_2 = connect_test_node(port, 2, &telemetry).await;
+    let mut validator = connect_test_node(port, 3, &telemetry).await;
+    let core_5_rotation = rotation_start(2);
+    let core_3_rotation = core_5_rotation + ROTATION_SLOTS * SLOT_MICROS;
+    let guarantees = [
+        (1, core_5_rotation, 5, 1),
+        (1, core_5_rotation + SLOT_MICROS, 5, 2),
+        (2, core_5_rotation + 2 * SLOT_MICROS, 5, 3),
+        (1, core_3_rotation, 3, 4),
+    ];
+    for (guarantor_id, submitted_at, core, id) in guarantees {
+        let guarantor = if guarantor_id == 1 {
+            &mut guarantor_1
+        } else {
+            &mut guarantor_2
+        };
+        let hash = wp_hash(id);
+        send_work_package(guarantor, submitted_at, core, hash, Stage::GuaranteeBuilt).await;
+        let built_at = stage_at(submitted_at, Stage::GuaranteeBuilt);
+        receive_guarantee(
+            &mut validator,
+            guarantor_id,
+            built_at + STAGE_MICROS,
+            built_at,
+            hash,
+        )
+        .await;
+    }
     common::flush_all(&telemetry).await;
 
+    let validator_row = |node_id: u8, guarantee_count: u64, last_submitted_at: u64| {
+        json!({
+            "node_id": common::node_id_hex(node_id),
+            "guarantee_count": guarantee_count,
+            "last_guarantee": json_time(stage_at(last_submitted_at, Stage::GuaranteeBuilt)),
+            "implementation_name": format!("test-node-{node_id}"),
+            "implementation_version": "1.0.0",
+            "is_connected": true,
+        })
+    };
     let path = format!("/api/grafana/cores/5/validators?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    assert_eq!(json["core"].as_i64().unwrap(), 5);
-    assert!(
-        json["validators"].is_array(),
-        "should have validators array"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "core": 5,
+            "validators": [
+                validator_row(1, 2, core_5_rotation + SLOT_MICROS),
+                validator_row(2, 1, core_5_rotation + 2 * SLOT_MICROS),
+            ],
+            "total_active": 2,
+        })
     );
-    assert!(json["total_active"].is_number(), "should have total_active");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
