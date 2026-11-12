@@ -1102,9 +1102,9 @@ async fn test_grafana_stats_slot_events_counts_every_author() {
 /// With a node filter the counters cover only that node's events: guarantor 2
 /// authored a block and received a work package, but built no guarantee and
 /// saw no failure. Each counter has its own event type, so an event type
-/// filter is refused.
+/// filter is refused; only some counters are per core, so `core` is too.
 #[tokio::test]
-#[ignore = "bug: stats ignores node and event_type"]
+#[ignore = "bug: stats ignores node, core and event_type"]
 async fn test_grafana_stats_filters() {
     let (server, telemetry, port, _store) = setup_test_api().await;
     let (mut nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
@@ -1124,7 +1124,7 @@ async fn test_grafana_stats_filters() {
             "wp_events": 1,
         })
     );
-    assert_rejects_params(&server, "/api/grafana/stats", &["event_type=105"]).await;
+    assert_rejects_params(&server, "/api/grafana/stats", &["core=3", "event_type=105"]).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3693,9 +3693,10 @@ async fn test_grafana_failure_rates() {
 
 /// A node filter weighs only that node's events: guarantor 1 received two work
 /// packages, one of which failed, and built and distributed a guarantee. The
-/// categories fix their own event types, so an event type is refused.
+/// categories fix their own event types, so an event type is refused; only some
+/// categories are per core, so `core` is too.
 #[tokio::test]
-#[ignore = "bug: failure-rates ignores node and event_type"]
+#[ignore = "bug: failure-rates ignores node, core and event_type"]
 async fn test_grafana_failure_rates_filters() {
     let (server, telemetry, port, _store) = setup_test_api().await;
     let (_nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
@@ -3730,7 +3731,12 @@ async fn test_grafana_failure_rates_filters() {
             }],
         })
     );
-    assert_rejects_params(&server, "/api/grafana/failure-rates", &["event_type=92"]).await;
+    assert_rejects_params(
+        &server,
+        "/api/grafana/failure-rates",
+        &["core=3", "event_type=92"],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -3977,9 +3983,9 @@ async fn test_grafana_guarantees_clean_distribution_succeeds() {
 
 /// A node filter counts only that node's distribution steps: the guarantor's,
 /// without the validator's receiving. Each total has its own event type, so an
-/// event type is refused.
+/// event type is refused; only some steps are per core, so `core` is too.
 #[tokio::test]
-#[ignore = "bug: guarantees ignores node and event_type"]
+#[ignore = "bug: guarantees ignores node, core and event_type"]
 async fn test_grafana_guarantees_filters() {
     let (server, telemetry, port, _store) = setup_test_api().await;
     let _nodes = distribute_one_guarantee(port, &telemetry).await;
@@ -4000,7 +4006,12 @@ async fn test_grafana_guarantees_filters() {
             "discarded": 0,
         })
     );
-    assert_rejects_params(&server, "/api/grafana/guarantees", &["event_type=105"]).await;
+    assert_rejects_params(
+        &server,
+        "/api/grafana/guarantees",
+        &["core=3", "event_type=105"],
+    )
+    .await;
 }
 
 /// A guarantor's row counts the guarantees it built on every core and lists
@@ -4125,9 +4136,9 @@ async fn test_grafana_wp_stats() {
 
 /// A node filter counts only the work packages that node was submitted and
 /// received: guarantor 2's one, refined. The totals have fixed event types, so
-/// an event type is refused.
+/// an event type is refused; only some totals are per core, so `core` is too.
 #[tokio::test]
-#[ignore = "bug: wp-stats ignores node and event_type"]
+#[ignore = "bug: wp-stats ignores node, core and event_type"]
 async fn test_grafana_wp_stats_filters() {
     let (server, telemetry, port, _store) = setup_test_api().await;
     let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
@@ -4152,7 +4163,12 @@ async fn test_grafana_wp_stats_filters() {
             "by_core": [{"core": 5, "count": 1}],
         })
     );
-    assert_rejects_params(&server, "/api/grafana/wp-stats", &["event_type=90"]).await;
+    assert_rejects_params(
+        &server,
+        "/api/grafana/wp-stats",
+        &["core=3", "event_type=90"],
+    )
+    .await;
 }
 
 /// Only nodes that built guarantees are listed, each with every guarantee it
