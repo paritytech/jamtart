@@ -342,13 +342,19 @@ pub fn authoring_event(ts: u64, slot: u32) -> Event {
 /// Construct an Authored event (event_type=42) with BlockOutline.
 #[allow(dead_code)]
 pub fn authored_event(ts: u64, authoring_id: u64) -> Event {
+    authored_event_with_hash(ts, authoring_id, [0xAA; 32])
+}
+
+/// Construct an Authored event (event_type=42) for the block with the given hash.
+#[allow(dead_code)]
+pub fn authored_event_with_hash(ts: u64, authoring_id: u64, hash: [u8; 32]) -> Event {
     use tart_backend::types::BlockSummary;
     Event::Authored {
         timestamp: ts,
         authoring_id,
         outline: BlockSummary {
             size_bytes: 2048,
-            hash: [0xAA; 32],
+            hash,
             num_tickets: 2,
             num_preimages: 1,
             total_preimages_size: 512,
@@ -392,6 +398,20 @@ pub fn wp_submission_event(ts: u64, builder: [u8; 32]) -> Event {
 /// Construct a WorkPackageReceived event (event_type=94).
 #[allow(dead_code)]
 pub fn wp_received_event(ts: u64, submission_id: u64, core: u16) -> Event {
+    let mut work_package_hash = [0xCC; 32];
+    work_package_hash[..8].copy_from_slice(&submission_id.to_le_bytes());
+    wp_received_event_with_hash(ts, submission_id, core, work_package_hash)
+}
+
+/// Construct a WorkPackageReceived event (event_type=94) for the work package
+/// with the given hash. Its two work items are for services 10 and 20.
+#[allow(dead_code)]
+pub fn wp_received_event_with_hash(
+    ts: u64,
+    submission_id: u64,
+    core: u16,
+    work_package_hash: [u8; 32],
+) -> Event {
     use tart_backend::types::*;
     Event::WorkPackageReceived {
         timestamp: ts,
@@ -399,11 +419,7 @@ pub fn wp_received_event(ts: u64, submission_id: u64, core: u16) -> Event {
         core,
         outline: WorkPackageSummary {
             work_package_size: 2048,
-            work_package_hash: {
-                let mut h = [0xCC; 32];
-                h[..8].copy_from_slice(&submission_id.to_le_bytes());
-                h
-            },
+            work_package_hash,
             anchor: [0xAA; 32],
             lookup_anchor_slot: 100,
             prerequisites: vec![],
@@ -452,54 +468,53 @@ pub fn authorized_event(ts: u64, submission_id: u64) -> Event {
     }
 }
 
-/// Construct a Refined event (event_type=101).
+/// Construct a Refined event (event_type=101) with one cost per work item of
+/// `wp_received_event`: 500_000 gas for service 10 and 200_000 for service 20.
 #[allow(dead_code)]
 pub fn refined_event(ts: u64, submission_id: u64) -> Event {
-    use tart_backend::types::*;
     Event::Refined {
         timestamp: ts,
         submission_or_share_id: submission_id,
-        costs: vec![RefineCost {
-            total: ExecCost {
-                gas_used: 500_000,
-                elapsed_ns: 1_000_000,
-            },
-            load_ns: 100_000,
-            host_call: RefineHostCallCost {
-                lookup: ExecCost {
-                    gas_used: 50_000,
-                    elapsed_ns: 100_000,
-                },
-                vm: ExecCost {
-                    gas_used: 200_000,
-                    elapsed_ns: 400_000,
-                },
-                mem: ExecCost {
-                    gas_used: 30_000,
-                    elapsed_ns: 60_000,
-                },
-                invoke: ExecCost {
-                    gas_used: 100_000,
-                    elapsed_ns: 200_000,
-                },
-                other: ExecCost {
-                    gas_used: 20_000,
-                    elapsed_ns: 40_000,
-                },
-            },
-        }],
+        costs: vec![refine_cost(500_000), refine_cost(200_000)],
+    }
+}
+
+fn refine_cost(gas_used: u64) -> RefineCost {
+    let exec_cost = |gas_used: u64| ExecCost {
+        gas_used,
+        elapsed_ns: gas_used * 2,
+    };
+    RefineCost {
+        total: exec_cost(gas_used),
+        load_ns: 100_000,
+        host_call: RefineHostCallCost {
+            lookup: exec_cost(gas_used / 10),
+            vm: exec_cost(gas_used * 2 / 5),
+            mem: exec_cost(gas_used * 3 / 50),
+            invoke: exec_cost(gas_used / 5),
+            other: exec_cost(gas_used / 25),
+        },
     }
 }
 
 /// Construct a WorkReportBuilt event (event_type=102).
 #[allow(dead_code)]
 pub fn work_report_built_event(ts: u64, submission_id: u64) -> Event {
-    use tart_backend::types::*;
+    work_report_built_event_with_hash(ts, submission_id, [0xDD; 32])
+}
+
+/// Construct a WorkReportBuilt event (event_type=102) for the work report with the given hash.
+#[allow(dead_code)]
+pub fn work_report_built_event_with_hash(
+    ts: u64,
+    submission_id: u64,
+    work_report_hash: [u8; 32],
+) -> Event {
     Event::WorkReportBuilt {
         timestamp: ts,
         submission_or_share_id: submission_id,
         outline: WorkReportSummary {
-            work_report_hash: [0xDD; 32],
+            work_report_hash,
             bundle_size: 4096,
             erasure_root: [0xEE; 32],
             segments_root: [0x11; 32],
@@ -653,6 +668,35 @@ pub fn guarantee_received_event(ts: u64, slot: u32, report_hash: [u8; 32]) -> Ev
     }
 }
 
+/// Construct a ReceivingGuarantee event (event_type=110): `sender` starts sending a guarantee to this node.
+#[allow(dead_code)]
+pub fn receiving_guarantee_event(ts: u64, sender: [u8; 32]) -> Event {
+    Event::ReceivingGuarantee {
+        timestamp: ts,
+        sender,
+    }
+}
+
+/// Construct a GuaranteeReceived event (event_type=112) completing the
+/// ReceivingGuarantee event `receiving_id`.
+#[allow(dead_code)]
+pub fn guarantee_received_event_with_id(
+    ts: u64,
+    receiving_id: u64,
+    slot: u32,
+    report_hash: [u8; 32],
+) -> Event {
+    Event::GuaranteeReceived {
+        timestamp: ts,
+        receiving_id,
+        outline: GuaranteeSummary {
+            work_report_hash: report_hash,
+            slot,
+            guarantors: vec![0, 1, 2],
+        },
+    }
+}
+
 /// Construct a GuaranteeDiscarded event (event_type=113).
 #[allow(dead_code)]
 pub fn guarantee_discarded_event(
@@ -679,6 +723,16 @@ pub fn sending_guarantee_event(ts: u64, built_id: u64) -> Event {
         timestamp: ts,
         built_id,
         recipient: [0x05; 32],
+    }
+}
+
+/// Construct a SendingGuarantee event (event_type=106) to `recipient`.
+#[allow(dead_code)]
+pub fn sending_guarantee_event_to(ts: u64, built_id: u64, recipient: [u8; 32]) -> Event {
+    Event::SendingGuarantee {
+        timestamp: ts,
+        built_id,
+        recipient,
     }
 }
 

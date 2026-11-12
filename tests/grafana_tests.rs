@@ -3675,7 +3675,7 @@ async fn test_grafana_execution_metrics() {
     // Inject WP lifecycle: WPReceived → Authorized → Refined → BlockExecuted
     // Test helpers have known values:
     //   authorized_event: gas=100_000, elapsed_ns=200_000, load_ns=50_000
-    //   refined_event: 1 work item, gas=500_000, elapsed_ns=1_000_000, load_ns=100_000
+    //   refined_event: 2 work items, gas=500_000 and 200_000, elapsed_ns=gas*2, load_ns=100_000
     //   block_executed_event([(10, 5000), (20, 3000)]): elapsed_ns=gas*2, load_ns=1000
     let events = vec![
         common::wp_received_event(ts, 11000, 0),
@@ -3787,7 +3787,7 @@ async fn test_grafana_execution_metrics() {
         !refine_entries.is_empty(),
         "should have refinement entries in by_service"
     );
-    // First service (aligned with the single work item) should have timing
+    // Refinement timing comes per work item
     let refine_with_timing = refine_entries
         .iter()
         .any(|e| e["avg_time_ns"].as_f64().unwrap() > 0.0);
