@@ -257,7 +257,10 @@ async fn test_realtime_metrics() {
         &best_blocks(100, slot_100_at + 400 * MICROS_PER_MILLI, 3),
     )
     .await;
-    metrics_tracker.wait_for_events(7).await;
+    common::within_10s(metrics_tracker.wait_for_events(7), || {
+        "metrics tracker did not record 7 events".to_string()
+    })
+    .await;
     wait_for_current_second_to_end().await;
 
     let json = get_json(&server, "/api/metrics/realtime?seconds=60").await;
@@ -293,8 +296,11 @@ async fn test_live_counters() {
     )
     .await;
     drop(leaving);
-    telemetry_server.wait_for_connections(1).await;
-    metrics_tracker.wait_for_events(6).await;
+    common::wait_for_connections(&telemetry_server, 1).await;
+    common::within_10s(metrics_tracker.wait_for_events(6), || {
+        "metrics tracker did not record 6 events".to_string()
+    })
+    .await;
     wait_for_current_second_to_end().await;
 
     let json = get_json(&server, "/api/metrics/live").await;
@@ -317,7 +323,7 @@ async fn test_network_info() {
     let _second = common::connect_test_node(telemetry_port, 2, &telemetry_server).await;
     let gone = common::connect_test_node(telemetry_port, 3, &telemetry_server).await;
     drop(gone);
-    telemetry_server.wait_for_connections(2).await;
+    common::wait_for_connections(&telemetry_server, 2).await;
     common::flush_and_wait(&telemetry_server).await;
 
     let json = get_json(&server, "/api/network").await;
@@ -683,7 +689,7 @@ async fn test_node_event_count_reconnect_cycle() {
     assert_eq!(get_json(&server, &node_path).await["event_count"], 4);
 
     drop(node);
-    telemetry_server.wait_for_connections(0).await;
+    common::wait_for_connections(&telemetry_server, 0).await;
     common::flush_and_wait(&telemetry_server).await;
     let disconnected = get_json(&server, &node_path).await;
     assert_eq!(disconnected["is_connected"], false);

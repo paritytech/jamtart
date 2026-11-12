@@ -179,9 +179,12 @@ fn service(
 /// Feeds `blocks` through a mock JAM node and returns once all are stored.
 async fn ingest(store: &EventStore, blocks: Vec<Block>) {
     let node = MockJamRpc::start(blocks).await;
-    ingest_until_closed(node.url(), store.pool(), SLOT_PERIOD_SECS)
-        .await
-        .expect("ingestion failed");
+    common::within_10s(
+        ingest_until_closed(node.url(), store.pool(), SLOT_PERIOD_SECS),
+        || "ingestion did not finish".to_string(),
+    )
+    .await
+    .expect("ingestion failed");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -840,8 +843,10 @@ async fn test_onchain_validator_detail() {
 
 /// Two redundant JAM_RPC_URLs pointing at the same node double-insert: each
 /// connection carries its own `seen` set and the insert has no existence guard.
+/// The connections run independently, so only a unique constraint with
+/// `ON CONFLICT DO NOTHING` turns this green; a shared `seen` set would not.
 #[tokio::test]
-#[ignore = "bug: #14 redundant JAM_RPC_URLs insert the same block twice"]
+#[ignore = "bug: #14 redundant JAM_RPC_URLs insert the same block twice (fix: unique constraint on the block)"]
 async fn test_onchain_multi_url_duplicate_inserts() {
     let (server, store) = setup_test_api().await;
 

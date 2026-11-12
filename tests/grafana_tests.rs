@@ -1307,7 +1307,7 @@ async fn test_grafana_node_disconnect() {
 
     // Drop node 2's stream
     drop(stream2);
-    telemetry.wait_for_connections(1).await;
+    common::wait_for_connections(&telemetry, 1).await;
     common::flush_and_wait(&telemetry).await;
 
     // Verify node 2 disconnected

@@ -71,7 +71,7 @@ pub async fn connect_test_node(port: u16, node_id: u8, server: &Arc<TelemetrySer
     let encoded = encode_message(&node_info).unwrap();
     stream.write_all(&encoded).await.unwrap();
 
-    server.wait_for_connections(expected).await;
+    wait_for_connections(server, expected).await;
     flush_and_wait(server).await;
 
     TestNode {
@@ -101,15 +101,34 @@ pub async fn send_events(node: &mut TestNode, events: &[Event]) -> Vec<u64> {
     node.events_sent += events.len() as u64;
 
     let received = node.server.wait_for_events(&node.node_id, node.events_sent);
-    tokio::time::timeout(Duration::from_secs(10), received)
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "server did not receive {} events from node {}",
-                node.events_sent, node.node_id
-            )
-        });
+    within_10s(received, || {
+        format!(
+            "server did not receive {} events from node {}",
+            node.events_sent, node.node_id
+        )
+    })
+    .await;
     event_ids
+}
+
+/// Wait until the server has exactly `expected` open node connections.
+#[allow(dead_code)]
+pub async fn wait_for_connections(server: &TelemetryServer, expected: usize) {
+    within_10s(server.wait_for_connections(expected), || {
+        format!("server did not reach {expected} connections")
+    })
+    .await;
+}
+
+/// Fails the test instead of hanging when an event never arrives.
+#[allow(dead_code)]
+pub async fn within_10s<T>(
+    future: impl std::future::Future<Output = T>,
+    failure: impl FnOnce() -> String,
+) -> T {
+    tokio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .unwrap_or_else(|_| panic!("{}", failure()))
 }
 
 /// Creates a test BlockSummary with reasonable default values
@@ -248,8 +267,10 @@ async fn refresh_aggregates(pool: &sqlx::PgPool) {
         let sql = format!(
             "CALL refresh_continuous_aggregate('{agg}', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '1 hour')"
         );
-        // Some aggregates may not exist in all test schemas — ignore errors
-        let _ = sqlx::query(&sql).execute(pool).await;
+        sqlx::query(&sql)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|error| panic!("refreshing {agg} failed: {error}"));
     }
 }
 
