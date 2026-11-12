@@ -3266,55 +3266,80 @@ async fn test_grafana_assurance_convergence_pending_buffer() {
 // Phase 3: New grafana endpoint tests
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Each category weighs its failures against all its counted events, and the
+/// nodes with failures are listed worst first: node 2 authored a block and
+/// failed twice to fetch a shard from guarantor 1, whose work package 2 failed.
+/// The recent failures list each failure event newest first, with its reason.
 #[tokio::test]
 async fn test_grafana_failure_rates() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Inject success + failure events
-    let events = vec![
-        common::wp_received_event(ts, 9100, 3),
-        common::wp_received_event(ts + 1000, 9101, 3),
-        common::wp_failed_event_with_reason(ts + 2000, 9100, "out of gas"),
-        common::shard_request_failed_event(ts + 3000, "timeout"),
-    ];
-    send_events(&mut stream, &events).await;
+    let (mut nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
+    let block_slot = slot_at(submitted_at) + 2;
+    send_block(&mut nodes, 2, block_slot).await;
+    let first_request_at = slot_start(block_slot + 1);
+    let mut shard_failed_at = Vec::new();
+    for requested_at in [first_request_at, first_request_at + millis(1000)] {
+        let request_id = send_events(
+            &mut nodes[1],
+            &[common::sending_shard_request_event(
+                requested_at,
+                [1; 32],
+                [0xEE; 32],
+                2,
+            )],
+        )
+        .await[0];
+        let failed_at = requested_at + millis(500);
+        send_events(
+            &mut nodes[1],
+            &[common::shard_request_failed_event_with_id(
+                failed_at, request_id, "timeout",
+            )],
+        )
+        .await;
+        shard_failed_at.push(failed_at);
+    }
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/failure-rates?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    assert!(
-        json["overall"]["total_events"].as_i64().unwrap() > 0,
-        "should have total events"
-    );
-    assert!(
-        json["overall"]["failed_events"].as_i64().unwrap() > 0,
-        "should have failures"
-    );
-    assert!(
-        json["overall"]["failure_rate"].as_f64().unwrap() > 0.0,
-        "rate should be > 0"
-    );
-
-    let categories = json["by_category"]
-        .as_array()
-        .expect("should have categories");
-    assert!(!categories.is_empty(), "should have category breakdown");
-
-    // recent_failures should have entries (from raw events)
-    let recent = json["recent_failures"]
-        .as_array()
-        .expect("should have recent_failures");
-    assert!(!recent.is_empty(), "should have recent failure events");
-    // Each recent failure should have event_name
-    assert!(
-        recent[0]["event_name"].is_string(),
-        "should have event_name"
+    let category = |name: &str, attempts: u64, failures: u64, rate: f64| json!({ "category": name, "attempts": attempts, "failures": failures, "rate": rate });
+    let node = |node_id: u8, total_events: u64, failures: u64| {
+        json!({
+            "node_id": common::node_id_hex(node_id),
+            "total_events": total_events,
+            "failures": failures,
+            "failure_rate": failures as f64 / total_events as f64,
+        })
+    };
+    let failure = |node_id: u8, event_type: u8, event_name: &str, at: u64, reason: &str| {
+        json!({
+            "event_type": event_type,
+            "event_name": event_name,
+            "node_id": common::node_id_hex(node_id),
+            "timestamp": json_time(at),
+            "reason": reason,
+        })
+    };
+    let wp_failed_at = stage_at(submitted_at + SLOT_MICROS, Stage::Authorized);
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "overall": { "total_events": 12, "failed_events": 3, "failure_rate": 0.25 },
+            "by_category": [
+                category("block_authoring", 2, 0, 0.0),
+                category("tickets", 0, 0, 0.0),
+                category("work_packages", 4, 1, 0.25),
+                category("guarantees", 2, 0, 0.0),
+                category("shards", 4, 2, 0.5),
+                category("assurances", 0, 0, 0.0),
+            ],
+            "by_node": [node(2, 7, 2), node(1, 5, 1)],
+            "recent_failures": [
+                failure(2, 122, "ShardRequestFailed", shard_failed_at[1], "timeout"),
+                failure(2, 122, "ShardRequestFailed", shard_failed_at[0], "timeout"),
+                failure(1, 92, "WorkPackageFailed", wp_failed_at, "authorization failed"),
+            ],
+        })
     );
 }
 
