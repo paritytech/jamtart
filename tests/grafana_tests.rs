@@ -1006,6 +1006,33 @@ async fn test_grafana_cores_summary() {
 // Scenario A: Services pipeline
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The `/services` row of each service of `send_accumulated_work_package`.
+fn accumulated_service(service_id: u32) -> Value {
+    match service_id {
+        10 => json!({
+            "service_id": "0x0000000a",
+            "work_packages": 1,
+            "refinements": 1,
+            "refinement_gas": 500_000,
+            "authorizations": 1,
+            "authorization_gas": 100_000,
+            "executions": 1,
+            "execution_gas": 50_000,
+        }),
+        20 => json!({
+            "service_id": "0x00000014",
+            "work_packages": 1,
+            "refinements": 1,
+            "refinement_gas": 200_000,
+            "authorizations": 1,
+            "authorization_gas": 0,
+            "executions": 1,
+            "execution_gas": 30_000,
+        }),
+        _ => unreachable!("send_accumulated_work_package has services 10 and 20 only"),
+    }
+}
+
 /// Each work item counts its work package, refinement and refine gas for its
 /// own service; the work package's authorization gas goes to its first service
 /// only; accumulation comes per service from BlockExecuted.
@@ -1019,29 +1046,34 @@ async fn test_grafana_services_pipeline() {
     let path = format!("/api/grafana/services?{}", time_range_params());
     assert_eq!(
         get_json(&server, &path).await,
-        json!([
-            {
-                "service_id": "0x0000000a",
-                "work_packages": 1,
-                "refinements": 1,
-                "refinement_gas": 500_000,
-                "authorizations": 1,
-                "authorization_gas": 100_000,
-                "executions": 1,
-                "execution_gas": 50_000,
-            },
-            {
-                "service_id": "0x00000014",
-                "work_packages": 1,
-                "refinements": 1,
-                "refinement_gas": 200_000,
-                "authorizations": 1,
-                "authorization_gas": 0,
-                "executions": 1,
-                "execution_gas": 30_000,
-            },
-        ])
+        json!([accumulated_service(10), accumulated_service(20)])
     );
+}
+
+/// The service filter takes decimal and `0x` hex IDs, plain or in Grafana's
+/// `{a,b}` multi-select form; IDs with no activity add no rows.
+#[tokio::test]
+async fn test_grafana_services_filter() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_accumulated_work_package(&mut node, rotation_start(1)).await;
+    common::flush_all(&telemetry).await;
+
+    for (filter, expected) in [
+        ("10", json!([accumulated_service(10)])),
+        ("0x14", json!([accumulated_service(20)])),
+        ("{0x0a,99}", json!([accumulated_service(10)])),
+        (
+            "10,0x14",
+            json!([accumulated_service(10), accumulated_service(20)]),
+        ),
+    ] {
+        let path = format!(
+            "/api/grafana/services?{}&service={filter}",
+            time_range_params()
+        );
+        assert_eq!(get_json(&server, &path).await, expected, "service={filter}");
+    }
 }
 
 /// A work package that fails before authorization counts as one work package
@@ -1611,93 +1643,42 @@ async fn test_grafana_services_timeseries_invalid_interval() {
     assert_eq!(response.status_code(), StatusCode::OK);
 }
 
+/// Without a filter every service gets its own row per bucket, with its work
+/// packages and its gas per phase.
 #[tokio::test]
-async fn test_grafana_services_timeseries_with_data() {
+async fn test_grafana_services_timeseries_all_services() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // WPReceived for core 3 (enricher maps core → service via work items)
-    // BlockExecuted carries per-service gas: services 10 and 20
-    let events = vec![
-        common::wp_received_event(ts, 9500, 3),
-        common::authorized_event(ts + 100_000, 9500),
-        common::refined_event(ts + 200_000, 9500),
-        common::block_executed_event(ts + 300_000, 42, &[(10, 50_000), (20, 30_000)]),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_accumulated_work_package(&mut node, rotation_start(1)).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/services/timeseries?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
-    // Verify structure — split gas columns
-    for entry in arr {
-        assert!(entry.get("ts").is_some(), "entry missing ts");
-        assert!(
-            entry.get("service_id").is_some(),
-            "entry missing service_id"
-        );
-        assert!(
-            entry.get("work_packages").is_some(),
-            "entry missing work_packages"
-        );
-        assert!(
-            entry.get("authorization_gas").is_some(),
-            "entry missing authorization_gas"
-        );
-        assert!(
-            entry.get("refinement_gas").is_some(),
-            "entry missing refinement_gas"
-        );
-        assert!(
-            entry.get("execution_gas").is_some(),
-            "entry missing execution_gas"
-        );
+    let mut rows = get_json(&server, &path).await;
+    for row in rows.as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("ts");
     }
-}
-
-#[tokio::test]
-async fn test_grafana_services_timeseries_service_filter() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let events = vec![common::block_executed_event(
-        ts,
-        42,
-        &[(10, 50_000), (20, 30_000)],
-    )];
-    send_events(&mut stream, &events).await;
-    common::flush_all(&telemetry).await;
-
-    // Filter to service 10 only
-    let path = format!(
-        "/api/grafana/services/timeseries?{}&interval=1m&service=10",
-        time_range_params()
+    assert_eq!(
+        rows,
+        json!([
+            {
+                "service_id": "0x0000000a",
+                "work_packages": 1,
+                "authorization_gas": 100_000,
+                "refinement_gas": 500_000,
+                "execution_gas": 50_000,
+            },
+            {
+                "service_id": "0x00000014",
+                "work_packages": 1,
+                "authorization_gas": 0,
+                "refinement_gas": 200_000,
+                "execution_gas": 30_000,
+            },
+        ])
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
-    for entry in arr {
-        assert_eq!(
-            entry["service_id"].as_str(),
-            Some("0x0000000a"),
-            "service filter should only return service 10 (0x0000000a)"
-        );
-    }
 }
 
 /// The per-service timeseries splits a service's gas into authorization,
