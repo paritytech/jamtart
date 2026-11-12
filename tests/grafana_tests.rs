@@ -821,6 +821,58 @@ async fn test_grafana_bottlenecks_with_pipeline() {
     assert_approx(&stage_timing["pipeline_total"]["p50_ms"], 500.0);
 }
 
+/// The core filter keeps only that core's work packages. On core 3 the failed
+/// work package counts its time up to the failure (100 ms) next to the
+/// distributed one's 500 ms; on core 5 the work package still being refined
+/// has no later stages and counts its time so far.
+#[tokio::test]
+async fn test_grafana_bottlenecks_core_filter() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let percentiles =
+        |p50_ms: Option<f64>, p95_ms: Option<f64>| json!({ "p50_ms": p50_ms, "p95_ms": p95_ms });
+    let stage = percentiles(Some(100.0), Some(100.0));
+    let not_reached = percentiles(None, None);
+    let path = format!("/api/grafana/bottlenecks?{}&core=3", time_range_params());
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([{
+            "stage_timing": {
+                "authorize": stage,
+                "refine": stage,
+                "report": stage,
+                "guarantee": stage,
+                "distribute": stage,
+                "pipeline_total": percentiles(Some(300.0), Some(480.0)),
+            },
+            "failure_rate": 0.5,
+            "total_wps": 2,
+            "failed_wps": 1,
+            "avg_pipeline_ms": 300.0,
+        }])
+    );
+    let path = format!("/api/grafana/bottlenecks?{}&core=5", time_range_params());
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([{
+            "stage_timing": {
+                "authorize": stage,
+                "refine": stage,
+                "report": not_reached,
+                "guarantee": not_reached,
+                "distribute": not_reached,
+                "pipeline_total": percentiles(Some(200.0), Some(200.0)),
+            },
+            "failure_rate": 0.0,
+            "total_wps": 1,
+            "failed_wps": 0,
+            "avg_pipeline_ms": 200.0,
+        }])
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Group 9: DB stats
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2450,58 +2502,100 @@ async fn test_grafana_wp_funnel_timeseries() {
     assert_eq!(data_row["failed"].as_i64(), Some(0), "expected failed=0");
 }
 
+/// The funnel timeseries core filter counts only that core's work packages.
+#[tokio::test]
+async fn test_grafana_wp_funnel_timeseries_core_filter() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let core_3 = json!({
+        "total": 2,
+        "received": 2,
+        "authorized": 1,
+        "refined": 1,
+        "report_built": 1,
+        "guarantee_built": 1,
+        "distributed": 1,
+        "failed": 1,
+    });
+    let core_5 = json!({
+        "total": 1,
+        "received": 1,
+        "authorized": 1,
+        "refined": 1,
+        "report_built": 0,
+        "guarantee_built": 0,
+        "distributed": 0,
+        "failed": 0,
+    });
+    for (core, expected) in [(3, core_3), (5, core_5)] {
+        let path = format!(
+            "/api/grafana/wp-funnel-timeseries?{}&interval=1m&core={core}",
+            time_range_params()
+        );
+        assert_eq!(single_bucket(&get_json(&server, &path).await), expected);
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Bottlenecks Timeseries
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Per bucket, each stage's percentiles cover the work packages that reached
+/// it; the whole pipeline takes 500, 100 (failed) and 200 ms (still refining),
+/// so its median is 200 ms. The core filter keeps core 5's work package only.
 #[tokio::test]
 async fn test_grafana_bottlenecks_timeseries() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let now = common::now_jce_micros();
-    let sid: u64 = 7000;
-    let events = vec![
-        common::wp_received_event(now, sid, 3),
-        common::authorized_event(now + 100_000, sid), // +100ms
-        common::refined_event(now + 200_000, sid),    // +100ms
-        common::work_report_built_event(now + 300_000, sid), // +100ms
-        common::guarantee_built_event(now + 400_000, sid), // +100ms
-        common::guarantees_distributed_event(now + 500_000, sid), // +100ms
-    ];
-    send_events(&mut stream, &events).await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/bottlenecks-timeseries?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "should have at least one bucket with data");
-
-    let data_row = &arr[0];
-    assert!(data_row["ts"].is_string(), "missing ts");
     assert_eq!(
-        data_row["total_wps"].as_i64(),
-        Some(1),
-        "expected total_wps=1"
+        single_bucket(&get_json(&server, &path).await),
+        json!({
+            "authorize_p50": 100.0,
+            "authorize_p95": 100.0,
+            "refine_p50": 100.0,
+            "refine_p95": 100.0,
+            "report_p50": 100.0,
+            "report_p95": 100.0,
+            "guarantee_p50": 100.0,
+            "guarantee_p95": 100.0,
+            "distribute_p50": 100.0,
+            "distribute_p95": 100.0,
+            "pipeline_p50": 200.0,
+            "pipeline_p95": 470.0,
+            "total_wps": 3,
+            "failed_wps": 1,
+        })
+    );
+    let path = format!(
+        "/api/grafana/bottlenecks-timeseries?{}&interval=1m&core=5",
+        time_range_params()
     );
     assert_eq!(
-        data_row["failed_wps"].as_i64(),
-        Some(0),
-        "expected failed_wps=0"
-    );
-    // authorize_p50 should be ~100ms (received→authorized delta is 100_000 JCE micros = 100ms)
-    let auth_p50 = data_row["authorize_p50"]
-        .as_f64()
-        .expect("authorize_p50 should be a number");
-    assert!(
-        auth_p50 > 50.0 && auth_p50 < 200.0,
-        "authorize_p50={auth_p50} should be ~100ms"
+        single_bucket(&get_json(&server, &path).await),
+        json!({
+            "authorize_p50": 100.0,
+            "authorize_p95": 100.0,
+            "refine_p50": 100.0,
+            "refine_p95": 100.0,
+            "report_p50": null,
+            "report_p95": null,
+            "guarantee_p50": null,
+            "guarantee_p95": null,
+            "distribute_p50": null,
+            "distribute_p95": null,
+            "pipeline_p50": 200.0,
+            "pipeline_p95": 200.0,
+            "total_wps": 1,
+            "failed_wps": 0,
+        })
     );
 }
 
