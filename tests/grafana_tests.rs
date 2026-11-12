@@ -862,35 +862,60 @@ async fn test_grafana_db_stats_structure() {
 // Group 10: Stats endpoint
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The headline counters count the range's guarantees, failures and work
+/// package receptions; `slot_events` is the busiest minute of authoring (3 by
+/// node 2), not the total of 5 blocks.
 #[tokio::test]
 async fn test_grafana_stats_basic() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Inject WPReceived and GuaranteeBuilt events
-    let events = vec![
-        common::wp_received_event(ts, 7000, 3),
-        common::wp_received_event(ts + 1000, 7001, 4),
-        common::guarantee_built_event(ts + 2000, 7000),
-    ];
-    send_events(&mut stream, &events).await;
+    let (mut nodes, _submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
+    let minute_start = slot_at(rotation_start(2));
+    for (author, slot) in [
+        (1, minute_start - 2),
+        (1, minute_start - 1),
+        (2, minute_start),
+        (2, minute_start + 1),
+        (2, minute_start + 2),
+    ] {
+        send_block(&mut nodes, author, slot).await;
+    }
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/stats?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    assert!(
-        json.get("connected_nodes").is_some(),
-        "missing connected_nodes"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "connected_nodes": 2,
+            "slot_events": 3,
+            "guarantees": 1,
+            "failures": 1,
+            "wp_events": 3,
+        })
     );
-    assert!(json.get("wp_events").is_some(), "missing wp_events");
-    assert!(json.get("guarantees").is_some(), "missing guarantees");
-    assert!(json.get("failures").is_some(), "missing failures");
-    assert!(json.get("slot_events").is_some(), "missing slot_events");
+}
+
+/// `slot_events` is documented as the most Authored(42) reports in any one
+/// minute; three blocks authored by two nodes in one minute make 3.
+#[tokio::test]
+#[ignore = "bug: stats slot_events is the busiest node's authoring minute, not the network's: 2 instead of 3"]
+async fn test_grafana_stats_slot_events_counts_every_author() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let mut nodes = vec![
+        connect_test_node(port, 1, &telemetry).await,
+        connect_test_node(port, 2, &telemetry).await,
+    ];
+    let minute_start = slot_at(rotation_start(1));
+    for (author, slot) in [
+        (1, minute_start),
+        (2, minute_start + 1),
+        (1, minute_start + 2),
+    ] {
+        send_block(&mut nodes, author, slot).await;
+    }
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/stats?{}", time_range_params());
+    assert_eq!(get_json(&server, &path).await["slot_events"], 3);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
