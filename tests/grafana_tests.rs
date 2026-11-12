@@ -581,75 +581,43 @@ async fn test_grafana_timeseries_invalid_group_by() {
 // Group 3: Timeseries with data
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Unfiltered, the timeseries counts every event type the node reported, by
+/// id and name: five work packages submitted and received, then three
+/// best-block changes.
 #[tokio::test]
 async fn test_grafana_timeseries_with_events() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Inject 5 WPReceived + 3 BestBlockChanged events
-    let mut events: Vec<Event> = Vec::new();
-    for i in 0..5u64 {
-        events.push(common::wp_received_event(ts + i * 1000, 1000 + i, 3));
-    }
-    for i in 0..3u32 {
-        events.push(common::best_block_event(ts + (i as u64) * 1000, 100 + i));
-    }
-
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let rotation = rotation_start(1);
+    receive_work_packages(&mut node, rotation, 3, &[1, 2, 3, 4, 5]).await;
+    let best_blocks: Vec<Event> = (5..8)
+        .map(|offset| {
+            let slot = slot_at(rotation) + offset;
+            let became_best_at = slot_start(slot) + millis(900);
+            common::best_block_event_with_hash(became_best_at, slot, common::block_hash(slot))
+        })
+        .collect();
+    send_events(&mut node, &best_blocks).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/timeseries?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("timeseries should return an array");
-
-    // Verify structure: each entry has ts, event_type, event_type_name, count
-    for entry in arr {
-        assert!(entry.get("ts").is_some(), "entry missing ts");
-        assert!(
-            entry.get("event_type").is_some(),
-            "entry missing event_type"
-        );
-        assert!(
-            entry.get("event_type_name").is_some(),
-            "entry missing event_type_name"
-        );
-        assert!(entry.get("count").is_some(), "entry missing count");
+    let mut counts: BTreeMap<(i64, String), i64> = BTreeMap::new();
+    for row in get_json(&server, &path).await.as_array().unwrap() {
+        let event_type = row["event_type"].as_i64().unwrap();
+        let name = row["event_type_name"].as_str().unwrap().to_string();
+        *counts.entry((event_type, name)).or_default() += row["count"].as_i64().unwrap();
     }
-
-    // Sum up counts per event type and verify names
-    let wp_count: i64 = arr
-        .iter()
-        .filter(|e| e["event_type"].as_i64() == Some(94))
-        .map(|e| e["count"].as_i64().unwrap_or(0))
-        .sum();
-    let bb_count: i64 = arr
-        .iter()
-        .filter(|e| e["event_type"].as_i64() == Some(11))
-        .map(|e| e["count"].as_i64().unwrap_or(0))
-        .sum();
-
-    assert_eq!(wp_count, 5, "expected 5 WPReceived events");
-    assert_eq!(bb_count, 3, "expected 3 BestBlockChanged events");
-
-    // Verify event_type_name mappings
-    for entry in arr {
-        match entry["event_type"].as_i64() {
-            Some(94) => assert_eq!(
-                entry["event_type_name"].as_str(),
-                Some("WorkPackageReceived")
-            ),
-            Some(11) => assert_eq!(entry["event_type_name"].as_str(), Some("BestBlockChanged")),
-            _ => {}
-        }
-    }
+    assert_eq!(
+        counts,
+        BTreeMap::from([
+            ((11, "BestBlockChanged".to_string()), 3),
+            ((90, "WorkPackageSubmission".to_string()), 5),
+            ((94, "WorkPackageReceived".to_string()), 5),
+        ])
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2362,177 +2330,164 @@ fn sum_counts_for_type(arr: &[Value], event_type: i64) -> i64 {
         .sum()
 }
 
+/// `node` distributes its assurance for the block at `slot` one second into
+/// the slot: it reaches each of `recipients`, 5 ms apart, and times out on
+/// each of `unreachable`. Returns the DistributingAssurance event id.
+async fn distribute_assurance(
+    node: &mut TestNode,
+    slot: u32,
+    recipients: &[u8],
+    unreachable: &[u8],
+) -> u64 {
+    let distributed_at = slot_start(slot) + millis(1000);
+    let distributing =
+        common::distributing_assurance_event(distributed_at, common::block_hash(slot));
+    let distributing_id = send_events(node, &[distributing]).await[0];
+    let sent = (1..).zip(recipients).map(|(order, recipient)| {
+        common::assurance_sent_event(
+            distributed_at + millis(5 * order),
+            distributing_id,
+            [*recipient; 32],
+        )
+    });
+    let failed = unreachable.iter().map(|recipient| {
+        common::assurance_send_failed_event(
+            distributed_at + millis(300),
+            distributing_id,
+            [*recipient; 32],
+            "timeout",
+        )
+    });
+    send_events(node, &sent.chain(failed).collect::<Vec<_>>()).await;
+    distributing_id
+}
+
+/// Validator `node` during `slot`: validators 2, 3 and 4 announce the slot's
+/// block, it imports the block and makes it its best, distributes its
+/// assurance for it to validators 2 to 6 (validator 7 is unreachable), then
+/// receives the assurances of validators 2 and 3.
+async fn send_validator_slot(node: &mut TestNode, slot: u32) {
+    let hash = common::block_hash(slot);
+    let at = |offset: u64| slot_start(slot) + millis(offset);
+    let mut block_events: Vec<Event> = [2, 3, 4]
+        .into_iter()
+        .map(|peer| {
+            let announced_at = at(300 + 10 * u64::from(peer));
+            common::block_announced_event_from(announced_at, [peer; 32], slot, hash)
+        })
+        .collect();
+    block_events.push(common::importing_event(at(400), slot, hash));
+    block_events.push(common::best_block_event_with_hash(at(900), slot, hash));
+    send_events(node, &block_events).await;
+    distribute_assurance(node, slot, &[2, 3, 4, 5, 6], &[7]).await;
+    let received: Vec<Event> = [2, 3]
+        .into_iter()
+        .map(|sender| {
+            let received_at = at(1400 + 10 * u64::from(sender));
+            common::assurance_received_event_with(received_at, hash, [sender; 32])
+        })
+        .collect();
+    send_events(node, &received).await;
+}
+
+/// Pre-aggregated event types are counted like raw ones: validator 1 hears
+/// the block announced three times, sends its assurance five times and
+/// receives two.
 #[tokio::test]
 async fn test_timeseries_pre_aggregated_event_types() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let mut events = Vec::new();
-    for i in 0..3u64 {
-        events.push(common::block_announced_event(ts + i * 1000, 100));
-    }
-    for i in 0..5u64 {
-        events.push(common::assurance_sent_event(ts + i * 1000));
-    }
-    for i in 0..2u64 {
-        events.push(common::assurance_received_event(ts + i * 1000));
-    }
-
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_validator_slot(&mut node, slot_at(rotation_start(1))).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/timeseries?{}&interval=1m&event_types=62,128,131",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
-    assert_eq!(sum_counts_for_type(arr, 62), 3, "expected 3 BlockAnnounced");
-    assert_eq!(sum_counts_for_type(arr, 128), 5, "expected 5 AssuranceSent");
     assert_eq!(
-        sum_counts_for_type(arr, 131),
-        2,
-        "expected 2 AssuranceReceived"
+        counts_by(&get_json(&server, &path).await, "event_type"),
+        BTreeMap::from([(62, 3), (128, 5), (131, 2)])
     );
 }
 
+/// Raw and pre-aggregated event types are counted side by side: the work
+/// packages a validator received next to its block announcements and
+/// assurances.
 #[tokio::test]
 async fn test_timeseries_mixed_raw_and_pre_aggregated() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let mut events = Vec::new();
-    // Raw event types (stay in ingested_raw_events)
-    for i in 0..2u64 {
-        events.push(common::wp_received_event(ts + i * 1000, 9000 + i, 3));
-    }
-    events.push(common::best_block_event(ts, 100));
-    // Pre-aggregated event type
-    for i in 0..3u64 {
-        events.push(common::block_announced_event(ts + i * 1000, 100));
-    }
-
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let rotation = rotation_start(1);
+    receive_work_packages(&mut node, rotation, 3, &[1, 2]).await;
+    send_validator_slot(&mut node, slot_at(rotation) + 2).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/timeseries?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
     assert_eq!(
-        sum_counts_for_type(arr, 94),
-        2,
-        "expected 2 WPReceived (raw)"
-    );
-    assert_eq!(
-        sum_counts_for_type(arr, 11),
-        1,
-        "expected 1 BestBlockChanged (raw)"
-    );
-    assert_eq!(
-        sum_counts_for_type(arr, 62),
-        3,
-        "expected 3 BlockAnnounced (pre-agg)"
+        counts_by(&get_json(&server, &path).await, "event_type"),
+        BTreeMap::from([
+            (11, 1),
+            (43, 1),
+            (62, 3),
+            (90, 2),
+            (94, 2),
+            (126, 1),
+            (127, 1),
+            (128, 5),
+            (131, 2),
+        ])
     );
 }
 
+/// A group name stands for its event types, raw or pre-aggregated:
+/// `assurances` is everything validator 1 did with assurances and nothing it
+/// did with blocks.
 #[tokio::test]
 async fn test_timeseries_group_filter_with_pre_aggregated() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let mut events = Vec::new();
-    for i in 0..2u64 {
-        events.push(common::assurance_sent_event(ts + i * 1000));
-    }
-    events.push(common::assurance_received_event(ts));
-    events.push(common::assurance_send_failed_event(ts, "timeout"));
-
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_validator_slot(&mut node, slot_at(rotation_start(1))).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/timeseries?{}&interval=1m&event_types=assurances",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
     assert_eq!(
-        sum_counts_for_type(arr, 127),
-        1,
-        "expected 1 AssuranceSendFailed"
-    );
-    assert_eq!(sum_counts_for_type(arr, 128), 2, "expected 2 AssuranceSent");
-    assert_eq!(
-        sum_counts_for_type(arr, 131),
-        1,
-        "expected 1 AssuranceReceived"
+        counts_by(&get_json(&server, &path).await, "event_type"),
+        BTreeMap::from([(126, 1), (127, 1), (128, 5), (131, 2)])
     );
 }
 
+/// The `failures` group spans both storage paths: work package failures
+/// (raw) and assurance send failures (pre-aggregated).
 #[tokio::test]
 async fn test_timeseries_failures_cross_storage_paths() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let mut events = Vec::new();
-    // WPFailed (92) stays raw
-    for i in 0..2u64 {
-        events.push(common::wp_received_event(ts + i * 1000, 7000 + i, 3));
-        events.push(common::wp_failed_event(ts + i * 1000 + 500, 7000 + i));
-    }
-    // AssuranceSendFailed (127) will be pre-aggregated
-    for i in 0..3u64 {
-        events.push(common::assurance_send_failed_event(
-            ts + i * 1000,
-            "timeout",
-        ));
-    }
-
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let rotation = rotation_start(1);
+    let submission_ids = receive_work_packages(&mut node, rotation, 3, &[1, 2]).await;
+    let failed_at = slot_start(slot_at(rotation) + 2);
+    let failures: Vec<Event> = (0..)
+        .zip(submission_ids)
+        .map(|(order, submission_id)| {
+            common::wp_failed_event(failed_at + millis(order), submission_id)
+        })
+        .collect();
+    send_events(&mut node, &failures).await;
+    send_validator_slot(&mut node, slot_at(rotation) + 3).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/timeseries?{}&interval=1m&event_types=failures",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
     assert_eq!(
-        sum_counts_for_type(arr, 92),
-        2,
-        "expected 2 WPFailed (raw path)"
-    );
-    assert_eq!(
-        sum_counts_for_type(arr, 127),
-        3,
-        "expected 3 AssuranceSendFailed (pre-agg path)"
+        counts_by(&get_json(&server, &path).await, "event_type"),
+        BTreeMap::from([(92, 2), (127, 1)])
     );
 }
 
@@ -2630,92 +2585,74 @@ async fn test_guarantee_receiving_slot_and_reason() {
     );
 }
 
+/// A one-minute bucket adds up what 30-second buckets keep apart: validator 1
+/// sends its assurance three times in the minute's first slot and twice six
+/// slots later, in its second half.
 #[tokio::test]
 async fn test_timeseries_multi_bucket_aggregation() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let mut events = Vec::new();
-    // 3 events in one 30s bucket
-    for i in 0..3u64 {
-        events.push(common::assurance_sent_event(ts + i * 1000));
-    }
-    // 2 events in the next 30s bucket (35s later)
-    for i in 0..2u64 {
-        events.push(common::assurance_sent_event(ts + 35_000_000 + i * 1000));
-    }
-
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let minute = rotation_start(1);
+    distribute_assurance(&mut node, slot_at(minute), &[2, 3, 4], &[]).await;
+    distribute_assurance(&mut node, slot_at(minute) + 6, &[2, 3], &[]).await;
     common::flush_all(&telemetry).await;
 
-    // At 1m resolution, both buckets should be merged
-    let path = format!(
-        "/api/grafana/timeseries?{}&interval=1m&event_types=128",
-        time_range_params()
+    let timeseries = |interval: &str| {
+        format!(
+            "/api/grafana/timeseries?{}&interval={interval}&event_types=128",
+            time_range_params()
+        )
+    };
+    let assurances_sent = |count: i64| json!({ "event_type": 128, "event_type_name": "AssuranceSent", "count": count });
+    assert_eq!(
+        single_bucket(&get_json(&server, &timeseries("1m")).await),
+        assurances_sent(5)
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
-    let total: i64 = sum_counts_for_type(arr, 128);
-    assert_eq!(total, 5, "expected 5 total AssuranceSent across buckets");
-
-    // At 30s resolution, should see two separate entries
-    let path_30s = format!(
-        "/api/grafana/timeseries?{}&interval=30s&event_types=128",
-        time_range_params()
+    assert_eq!(
+        get_json(&server, &timeseries("30s")).await,
+        json!([
+            with_fields(assurances_sent(3), json!({ "ts": json_time(minute) })),
+            with_fields(
+                assurances_sent(2),
+                json!({ "ts": json_time(minute + 5 * SLOT_MICROS) })
+            ),
+        ])
     );
-    let response_30s = server.get(&path_30s).await;
-    assert_eq!(response_30s.status_code(), StatusCode::OK);
-
-    let json_30s: Value = response_30s.json();
-    let arr_30s = json_30s.as_array().expect("should return array");
-
-    let counts: Vec<i64> = arr_30s
-        .iter()
-        .filter(|e| e["event_type"].as_i64() == Some(128))
-        .map(|e| e["count"].as_i64().unwrap_or(0))
-        .collect();
-    assert_eq!(counts.len(), 2, "expected 2 separate 30s buckets");
-    assert!(counts.contains(&3), "expected bucket with count=3");
-    assert!(counts.contains(&2), "expected bucket with count=2");
 }
 
+/// `/events` lists pre-aggregated event types too, newest first, each with its
+/// payload: every AssuranceSent refers to the node's DistributingAssurance.
 #[tokio::test]
 async fn test_events_endpoint_returns_pre_aggregated_types() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let mut events = Vec::new();
-    for i in 0..3u64 {
-        events.push(common::assurance_sent_event(ts + i * 1000));
-    }
-
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let slot = slot_at(rotation_start(1));
+    let distributing_id = distribute_assurance(&mut node, slot, &[2, 3, 4], &[]).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/events?{}&event_types=128",
         time_range_params()
     );
-    let response = server.get(&path).await;
-
-    // After migration 020: all types write to ingested_raw_events (1h retention).
-    // /events no longer rejects pre-aggregated types — all 115 types are browsable.
+    let page = get_json(&server, &path).await;
+    let sent_at = |order: u64| slot_start(slot) + millis(1000 + 5 * order);
     assert_eq!(
-        response.status_code(),
-        StatusCode::OK,
-        "all event types should now be browsable (unified architecture)"
+        event_summaries(&page),
+        [3, 2, 1].map(|order| event_summary(128, sent_at(order), 1))
     );
-    let json: Value = response.json();
-    let arr = json["events"].as_array().expect("should have events array");
-    assert_eq!(arr.len(), 3, "expected 3 assurance events");
+    let deliveries: Vec<Value> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            let sent = &event["data"]["AssuranceSent"];
+            json!([sent["distributing_id"], sent["recipient"]])
+        })
+        .collect();
+    assert_eq!(
+        deliveries,
+        [4u8, 3, 2].map(|recipient| json!([distributing_id, vec![recipient; 32]]))
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

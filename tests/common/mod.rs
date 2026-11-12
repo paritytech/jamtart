@@ -601,18 +601,6 @@ pub fn node_id_hex(node_id: u8) -> String {
 // Pre-aggregated event constructors (for storage optimization tests)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Construct a BlockAnnounced event (event_type=62).
-#[allow(dead_code)]
-pub fn block_announced_event(ts: u64, slot: u32) -> Event {
-    Event::BlockAnnounced {
-        timestamp: ts,
-        peer: [0x01; 32],
-        announcer: ConnectionSide::Remote,
-        slot,
-        hash: [0xAA; 32],
-    }
-}
-
 /// Construct a BlockAnnounced event (event_type=62): `peer` announced the block to this node.
 #[allow(dead_code)]
 pub fn block_announced_event_from(ts: u64, peer: [u8; 32], slot: u32, hash: [u8; 32]) -> Event {
@@ -625,23 +613,14 @@ pub fn block_announced_event_from(ts: u64, peer: [u8; 32], slot: u32, hash: [u8;
     }
 }
 
-/// Construct an AssuranceSent event (event_type=128).
+/// Construct an AssuranceSent event (event_type=128): the assurance of the
+/// DistributingAssurance event `distributing_id` reached `recipient`.
 #[allow(dead_code)]
-pub fn assurance_sent_event(ts: u64) -> Event {
+pub fn assurance_sent_event(ts: u64, distributing_id: u64, recipient: [u8; 32]) -> Event {
     Event::AssuranceSent {
         timestamp: ts,
-        distributing_id: 1,
-        recipient: [0x02; 32],
-    }
-}
-
-/// Construct an AssuranceReceived event (event_type=131).
-#[allow(dead_code)]
-pub fn assurance_received_event(ts: u64) -> Event {
-    Event::AssuranceReceived {
-        timestamp: ts,
-        sender: [0x03; 32],
-        anchor: [0xBB; 32],
+        distributing_id,
+        recipient,
     }
 }
 
@@ -668,13 +647,19 @@ pub fn distributing_assurance_event(ts: u64, anchor: [u8; 32]) -> Event {
     }
 }
 
-/// Construct an AssuranceSendFailed event (event_type=127).
+/// Construct an AssuranceSendFailed event (event_type=127): the assurance of
+/// the DistributingAssurance event `distributing_id` did not reach `recipient`.
 #[allow(dead_code)]
-pub fn assurance_send_failed_event(ts: u64, reason: &str) -> Event {
+pub fn assurance_send_failed_event(
+    ts: u64,
+    distributing_id: u64,
+    recipient: [u8; 32],
+    reason: &str,
+) -> Event {
     Event::AssuranceSendFailed {
         timestamp: ts,
-        distributing_id: 1,
-        recipient: [0x04; 32],
+        distributing_id,
+        recipient,
         reason: BoundedString::new(reason).unwrap(),
     }
 }
