@@ -664,20 +664,6 @@ pub fn assurance_send_failed_event(
     }
 }
 
-/// Construct a GuaranteeReceived event (event_type=112).
-#[allow(dead_code)]
-pub fn guarantee_received_event(ts: u64, slot: u32, report_hash: [u8; 32]) -> Event {
-    Event::GuaranteeReceived {
-        timestamp: ts,
-        receiving_id: 1,
-        outline: GuaranteeSummary {
-            work_report_hash: report_hash,
-            slot,
-            guarantors: vec![0, 1, 2],
-        },
-    }
-}
-
 /// Construct a ReceivingGuarantee event (event_type=110): `sender` starts sending a guarantee to this node.
 #[allow(dead_code)]
 pub fn receiving_guarantee_event(ts: u64, sender: [u8; 32]) -> Event {
@@ -723,16 +709,6 @@ pub fn guarantee_discarded_event(
             guarantors: vec![0, 1, 2],
         },
         reason,
-    }
-}
-
-/// Construct a SendingGuarantee event (event_type=106).
-#[allow(dead_code)]
-pub fn sending_guarantee_event(ts: u64, built_id: u64) -> Event {
-    Event::SendingGuarantee {
-        timestamp: ts,
-        built_id,
-        recipient: [0x05; 32],
     }
 }
 

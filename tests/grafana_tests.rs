@@ -370,6 +370,32 @@ async fn send_guarantees_in_one_slot(port: u16, telemetry: &Arc<TelemetryServer>
     nodes
 }
 
+/// After `send_guarantees_in_one_slot`, validator 4 drops work package 2's
+/// guarantee for holding too many; in the next slot the block reports the
+/// guarantees on chain and the validators drop the rest.
+async fn discard_guarantees_in_next_slot(nodes: &mut [TestNode]) {
+    let built_at = stage_at(rotation_start(1), Stage::GuaranteeBuilt);
+    let built_slot = slot_at(built_at);
+    let discard = |at: u64, hash_id: u8, reason: GuaranteeDiscardReason| {
+        common::guarantee_discarded_event(at, built_slot, report_hash(wp_hash(hash_id)), reason)
+    };
+    let reported_at = slot_start(built_slot + 1) + millis(600);
+    let reported = |hash_id: u8, offset: u64| {
+        discard(
+            reported_at + millis(offset),
+            hash_id,
+            GuaranteeDiscardReason::PackageReportedOnChain,
+        )
+    };
+    let too_many = discard(
+        built_at + millis(300),
+        2,
+        GuaranteeDiscardReason::TooManyGuarantees,
+    );
+    send_events(&mut nodes[2], &[reported(1, 0), reported(2, 1)]).await;
+    send_events(&mut nodes[3], &[too_many, reported(1, 10)]).await;
+}
+
 /// Guarantor 1 builds two guarantees on core 5 three rotations ago and one on
 /// core 3 in the last rotation; validator 2 receives each 100 ms after it was
 /// built. Returns the connected nodes.
@@ -2491,97 +2517,45 @@ async fn test_timeseries_failures_cross_storage_paths() {
     );
 }
 
+/// SendingGuarantee(106) and GuaranteeSent(108) carry no core; they take the
+/// core of the work package whose guarantee is sent, so a core filter keeps
+/// them on core 5 and leaves core 3 empty.
 #[tokio::test]
 async fn test_guarantee_sending_enriched_core_in_timeseries() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Full enricher chain: WPReceived → GuaranteeBuilt → SendingGuarantee → GuaranteeSent
-    let events = vec![
-        common::wp_received_event(ts, 8000, 3),
-        common::guarantee_built_event(ts + 1000, 8000),
-        common::sending_guarantee_event(ts + 2000, 1), // built_id=1 (first event from this node)
-        common::guarantee_sent_event(ts + 3000, 1),    // sending_id=1
-    ];
-
-    send_events(&mut stream, &events).await;
+    let _nodes = distribute_one_guarantee(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
-    let path = format!(
-        "/api/grafana/timeseries?{}&interval=1m&event_types=106,108",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
+    let on_core = |core: u16| {
+        format!(
+            "/api/grafana/timeseries?{}&interval=1m&event_types=106,108&core={core}",
+            time_range_params()
+        )
+    };
     assert_eq!(
-        sum_counts_for_type(arr, 106),
-        1,
-        "expected 1 SendingGuarantee"
+        counts_by(&get_json(&server, &on_core(5)).await, "event_type"),
+        BTreeMap::from([(106, 1), (108, 1)])
     );
-    assert_eq!(sum_counts_for_type(arr, 108), 1, "expected 1 GuaranteeSent");
+    assert_eq!(get_json(&server, &on_core(3)).await, json!([]));
 }
 
+/// Validators' guarantee receptions and discards are counted whatever the
+/// discard reason: validators 3 and 4 each start receiving and receive two
+/// guarantees, and discard both.
 #[tokio::test]
 async fn test_guarantee_receiving_slot_and_reason() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    let report_hash = [0xDD; 32];
-
-    let mut events = Vec::new();
-    // 2x GuaranteeReceived
-    for i in 0..2u64 {
-        events.push(common::guarantee_received_event(
-            ts + i * 1000,
-            200,
-            report_hash,
-        ));
-    }
-    // 3x GuaranteeDiscarded with Superseded + 1x with TooManyGuarantees
-    for i in 0..3u64 {
-        events.push(common::guarantee_discarded_event(
-            ts + i * 1000,
-            200,
-            report_hash,
-            GuaranteeDiscardReason::ReplacedByBetter,
-        ));
-    }
-    events.push(common::guarantee_discarded_event(
-        ts + 3000,
-        200,
-        report_hash,
-        GuaranteeDiscardReason::TooManyGuarantees,
-    ));
-
-    send_events(&mut stream, &events).await;
+    let mut nodes = send_guarantees_in_one_slot(port, &telemetry).await;
+    discard_guarantees_in_next_slot(&mut nodes).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
-        "/api/grafana/timeseries?{}&interval=1m&event_types=112,113",
+        "/api/grafana/timeseries?{}&interval=1m&event_types=guarantee_receiving",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
     assert_eq!(
-        sum_counts_for_type(arr, 112),
-        2,
-        "expected 2 GuaranteeReceived"
-    );
-    assert_eq!(
-        sum_counts_for_type(arr, 113),
-        4,
-        "expected 4 GuaranteeDiscarded"
+        counts_by(&get_json(&server, &path).await, "event_type"),
+        BTreeMap::from([(110, 4), (112, 4), (113, 4)])
     );
 }
 
@@ -2659,110 +2633,45 @@ async fn test_events_endpoint_returns_pre_aggregated_types() {
 // Group 14: Post-refactoring tests for count tables + new endpoints
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Discards are counted per bucket and reason, over all validators, the
+/// reason named with its JIP-3 code.
 #[tokio::test]
 async fn test_guarantee_discards_endpoint() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    let report_hash = [0xDD; 32];
-
-    let mut events = Vec::new();
-    // 3x GuaranteeDiscarded with ReplacedByBetter
-    for i in 0..3u64 {
-        events.push(common::guarantee_discarded_event(
-            ts + i * 1000,
-            200,
-            report_hash,
-            GuaranteeDiscardReason::ReplacedByBetter,
-        ));
-    }
-    // 2x GuaranteeDiscarded with TooManyGuarantees
-    for i in 0..2u64 {
-        events.push(common::guarantee_discarded_event(
-            ts + 3000 + i * 1000,
-            200,
-            report_hash,
-            GuaranteeDiscardReason::TooManyGuarantees,
-        ));
-    }
-
-    send_events(&mut stream, &events).await;
+    let mut nodes = send_guarantees_in_one_slot(port, &telemetry).await;
+    discard_guarantees_in_next_slot(&mut nodes).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/guarantee-discards?{}&interval=30s",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
-    // Sum counts by reason
-    let replaced: i64 = arr
-        .iter()
-        .filter(|e| {
-            e["reason"]
-                .as_str()
-                .is_some_and(|r| r.contains("ReplacedByBetter"))
-        })
-        .map(|e| e["count"].as_i64().unwrap_or(0))
-        .sum();
-    let too_many: i64 = arr
-        .iter()
-        .filter(|e| {
-            e["reason"]
-                .as_str()
-                .is_some_and(|r| r.contains("TooManyGuarantees"))
-        })
-        .map(|e| e["count"].as_i64().unwrap_or(0))
-        .sum();
-
-    assert_eq!(replaced, 3, "expected 3 ReplacedByBetter discards");
-    assert_eq!(too_many, 2, "expected 2 TooManyGuarantees discards");
+    let bucket = json_time(rotation_start(1));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([
+            { "ts": bucket, "reason": "PackageReportedOnChain(0)", "count": 3 },
+            { "ts": bucket, "reason": "TooManyGuarantees(3)", "count": 1 },
+        ])
+    );
 }
 
+/// Grouped by core, the guarantee's two sending steps, SendingGuarantee(106)
+/// and GuaranteeSent(108), are counted on the core of its work package.
 #[tokio::test]
 async fn test_timeseries_group_by_core_with_pre_aggregated() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Full enricher chain: WPReceived(core=3) → GuaranteeBuilt → SendingGuarantee → GuaranteeSent
-    let events = vec![
-        common::wp_received_event(ts, 8500, 3),
-        common::guarantee_built_event(ts + 1000, 8500),
-        common::sending_guarantee_event(ts + 2000, 1),
-        common::guarantee_sent_event(ts + 3000, 1),
-    ];
-
-    send_events(&mut stream, &events).await;
+    let _nodes = distribute_one_guarantee(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/timeseries?{}&interval=1m&event_types=106,108&group_by=core",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
-    // Should have results grouped by core
-    assert!(!arr.is_empty(), "expected results for group_by=core");
-    // All results should have core=3
-    for entry in arr {
-        assert_eq!(
-            entry["core"].as_i64(),
-            Some(3),
-            "expected core=3, got {:?}",
-            entry
-        );
-    }
+    assert_eq!(
+        counts_by(&get_json(&server, &path).await, "core"),
+        BTreeMap::from([(5, 2)])
+    );
 }
 
 /// WorkPackageHashMapped(160) carries only a submission id; it is attributed
