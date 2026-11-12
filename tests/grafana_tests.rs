@@ -85,6 +85,23 @@ async fn get_json(server: &TestServer, path: &str) -> Value {
     response.json()
 }
 
+/// `endpoint` answers 400 to each of `params`: filters on a dimension its data does not have.
+async fn assert_rejects_params(server: &TestServer, endpoint: &str, params: &[&str]) {
+    for param in params {
+        let path = format!("{endpoint}?{}&{param}", time_range_params());
+        let status = server.get(&path).await.status_code();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "GET {path}");
+    }
+}
+
+fn node_filter(node_id: u8) -> String {
+    format!(
+        "{}&node={}",
+        time_range_params(),
+        common::node_id_hex(node_id)
+    )
+}
+
 #[track_caller]
 fn assert_approx(actual: &Value, expected: f64) {
     let actual = actual
@@ -751,6 +768,44 @@ async fn test_grafana_blocks_contents_from_authored() {
     );
 }
 
+/// A node filter lists only the blocks that node authored; blocks carry no
+/// core, and the event type is fixed to Authored(42).
+#[tokio::test]
+#[ignore = "bug: blocks/contents ignores node, core and event_type"]
+async fn test_grafana_blocks_contents_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let mut nodes = vec![
+        connect_test_node(port, 1, &telemetry).await,
+        connect_test_node(port, 2, &telemetry).await,
+    ];
+    let slot = slot_at(rotation_start(1));
+    send_block(&mut nodes, 1, slot).await;
+    send_block(&mut nodes, 2, slot + 1).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/blocks/contents?{}", node_filter(2));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([{
+            "slot": slot + 1,
+            "timestamp": json_time(slot_start(slot + 1) + millis(400)),
+            "node_id": common::node_id_hex(2),
+            "num_guarantees": 3,
+            "num_assurances": 2,
+            "num_preimages": 1,
+            "num_tickets": 2,
+            "num_disputes": 0,
+            "extrinsic_size": 2048,
+        }])
+    );
+    assert_rejects_params(
+        &server,
+        "/api/grafana/blocks/contents",
+        &["core=3", "event_type=42"],
+    )
+    .await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Group 7: WP Funnel
 // ─────────────────────────────────────────────────────────────────────────────
@@ -785,6 +840,46 @@ async fn test_grafana_wp_funnel_with_full_pipeline() {
             "failed": 0,
         })
     );
+}
+
+/// The funnel can be narrowed to the work packages one node received or one
+/// core worked on; its stages are fixed, so an event type filter is refused.
+#[tokio::test]
+#[ignore = "bug: wp-funnel ignores node, core and event_type"]
+async fn test_grafana_wp_funnel_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/wp-funnel?{}", node_filter(2));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "total": 1,
+            "received": 1,
+            "authorized": 1,
+            "refined": 1,
+            "report_built": 0,
+            "guarantee_built": 0,
+            "distributed": 0,
+            "failed": 0,
+        })
+    );
+    let path = format!("/api/grafana/wp-funnel?{}&core=3", time_range_params());
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "total": 2,
+            "received": 2,
+            "authorized": 1,
+            "refined": 1,
+            "report_built": 1,
+            "guarantee_built": 1,
+            "distributed": 1,
+            "failed": 1,
+        })
+    );
+    assert_rejects_params(&server, "/api/grafana/wp-funnel", &["event_type=94"]).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -871,6 +966,40 @@ async fn test_grafana_bottlenecks_core_filter() {
             "avg_pipeline_ms": 200.0,
         }])
     );
+}
+
+/// A node filter keeps the work packages that node received: guarantor 2's
+/// one, still being refined. The stages are fixed, so an event type is refused.
+#[tokio::test]
+#[ignore = "bug: bottlenecks ignores node and event_type"]
+async fn test_grafana_bottlenecks_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let percentiles =
+        |p50_ms: Option<f64>, p95_ms: Option<f64>| json!({ "p50_ms": p50_ms, "p95_ms": p95_ms });
+    let stage = percentiles(Some(100.0), Some(100.0));
+    let not_reached = percentiles(None, None);
+    let path = format!("/api/grafana/bottlenecks?{}", node_filter(2));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([{
+            "stage_timing": {
+                "authorize": stage,
+                "refine": stage,
+                "report": not_reached,
+                "guarantee": not_reached,
+                "distribute": not_reached,
+                "pipeline_total": percentiles(Some(200.0), Some(200.0)),
+            },
+            "failure_rate": 0.0,
+            "total_wps": 1,
+            "failed_wps": 0,
+            "avg_pipeline_ms": 200.0,
+        }])
+    );
+    assert_rejects_params(&server, "/api/grafana/bottlenecks", &["event_type=94"]).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -970,6 +1099,34 @@ async fn test_grafana_stats_slot_events_counts_every_author() {
     assert_eq!(get_json(&server, &path).await["slot_events"], 3);
 }
 
+/// With a node filter the counters cover only that node's events: guarantor 2
+/// authored a block and received a work package, but built no guarantee and
+/// saw no failure. Each counter has its own event type, so an event type
+/// filter is refused.
+#[tokio::test]
+#[ignore = "bug: stats ignores node and event_type"]
+async fn test_grafana_stats_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let (mut nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
+    send_block(&mut nodes, 2, slot_at(submitted_at) + 2).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/stats?{}", node_filter(2));
+    let stats = get_json(&server, &path).await;
+    let counters = ["slot_events", "guarantees", "failures", "wp_events"]
+        .map(|counter| (counter, stats[counter].clone()));
+    assert_eq!(
+        Value::from_iter(counters),
+        json!({
+            "slot_events": 1,
+            "guarantees": 0,
+            "failures": 0,
+            "wp_events": 1,
+        })
+    );
+    assert_rejects_params(&server, "/api/grafana/stats", &["event_type=105"]).await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Group 11: Cores
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1000,6 +1157,29 @@ async fn test_grafana_cores_summary() {
     assert_eq!(get_json(&server, &path).await, json!([core_3, core_5]));
     let path = format!("/api/grafana/cores?{}&core=5", time_range_params());
     assert_eq!(get_json(&server, &path).await, json!([core_5]));
+}
+
+/// A node filter counts only that node's work: guarantor 1 worked on core 3
+/// alone. Each counter has its own event type, so an event type is refused.
+#[tokio::test]
+#[ignore = "bug: cores ignores node and event_type"]
+async fn test_grafana_cores_summary_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let (_nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/cores?{}", node_filter(1));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([{
+            "core": 3,
+            "work_packages": 2,
+            "guarantees": 1,
+            "failures": 1,
+            "last_activity": json_time(stage_at(submitted_at + SLOT_MICROS, Stage::Received)),
+        }])
+    );
+    assert_rejects_params(&server, "/api/grafana/cores", &["event_type=94"]).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1251,6 +1431,21 @@ async fn test_grafana_blocks_convergence_multi_node() {
     assert_eq!(get_json(&server, &convergence(99)).await, json!([]));
 }
 
+/// Each row pools the propagation of one block over all nodes, and blocks
+/// belong to no core, so neither a node nor a core filter has data to apply to.
+#[tokio::test]
+#[ignore = "bug: blocks/convergence ignores node and core"]
+async fn test_grafana_blocks_convergence_rejects_node_and_core() {
+    let (server, _telemetry, _port, _store) = setup_test_api().await;
+    let node = format!("node={}", common::node_id_hex(1));
+    assert_rejects_params(
+        &server,
+        "/api/grafana/blocks/convergence",
+        &[&node, "core=3"],
+    )
+    .await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Scenario D: WP failure & partial pipeline
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1405,6 +1600,33 @@ async fn test_grafana_node_stats_aggregate_and_filter() {
     }
 }
 
+/// Status(10) reports carry no core and are the only event type behind node
+/// stats, so neither can be filtered on.
+#[tokio::test]
+#[ignore = "bug: node-stats ignores core and event_type"]
+async fn test_grafana_node_stats_rejects_core_and_event_type() {
+    let (server, _telemetry, _port, _store) = setup_test_api().await;
+    assert_rejects_params(
+        &server,
+        "/api/grafana/node-stats",
+        &["core=3", "event_type=10"],
+    )
+    .await;
+}
+
+/// The aggregate is built from the same Status(10) reports as node-stats.
+#[tokio::test]
+#[ignore = "bug: node-stats-aggregate ignores core and event_type"]
+async fn test_grafana_node_stats_aggregate_rejects_core_and_event_type() {
+    let (server, _telemetry, _port, _store) = setup_test_api().await;
+    assert_rejects_params(
+        &server,
+        "/api/grafana/node-stats-aggregate",
+        &["core=3", "event_type=10"],
+    )
+    .await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Scenario F: Cores detail mode
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1437,6 +1659,35 @@ async fn test_grafana_cores_detail() {
             ],
         })
     );
+}
+
+/// A node filter keeps only that node's work on the core: guarantor 2 never
+/// worked on core 3. The path already names the core and the counters have
+/// fixed event types, so `core` and `event_type` are refused.
+#[tokio::test]
+#[ignore = "bug: cores/{core} ignores node, core and event_type"]
+async fn test_grafana_cores_detail_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/cores/3?{}", node_filter(2));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "core": 3,
+            "work_packages": 0,
+            "guarantees": 0,
+            "failures": 0,
+            "recent_work_packages": [],
+        })
+    );
+    assert_rejects_params(
+        &server,
+        "/api/grafana/cores/3",
+        &["core=5", "event_type=94"],
+    )
+    .await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3168,6 +3419,20 @@ async fn test_grafana_da_stats() {
     assert_eq!(get_json(&server, &path).await, json!([node_3]));
 }
 
+/// DA statistics are kept per node, with no core, and each count has its own
+/// event types, so neither a core nor an event type can be filtered on.
+#[tokio::test]
+#[ignore = "bug: da-stats ignores core and event_type"]
+async fn test_grafana_da_stats_rejects_core_and_event_type() {
+    let (server, _telemetry, _port, _store) = setup_test_api().await;
+    assert_rejects_params(
+        &server,
+        "/api/grafana/da-stats",
+        &["core=3", "event_type=125"],
+    )
+    .await;
+}
+
 /// Shard latencies of all nodes are pooled per side and reported as the upper
 /// edge of their histogram bucket. Assurer round-trips 30, 50, 70 and 1500 ms
 /// (the failure): median in 50-100 ms, slowest in 1-2 s. Guarantor intake 3, 5
@@ -3200,6 +3465,14 @@ async fn test_grafana_shard_latency() {
             "failed_count": 1,
         })
     );
+}
+
+/// Shard latency histograms are kept per node, with no core to filter on.
+#[tokio::test]
+#[ignore = "bug: shard-latency ignores core"]
+async fn test_grafana_shard_latency_rejects_core() {
+    let (server, _telemetry, _port, _store) = setup_test_api().await;
+    assert_rejects_params(&server, "/api/grafana/shard-latency", &["core=3"]).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3418,6 +3691,48 @@ async fn test_grafana_failure_rates() {
     );
 }
 
+/// A node filter weighs only that node's events: guarantor 1 received two work
+/// packages, one of which failed, and built and distributed a guarantee. The
+/// categories fix their own event types, so an event type is refused.
+#[tokio::test]
+#[ignore = "bug: failure-rates ignores node and event_type"]
+async fn test_grafana_failure_rates_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let (_nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let category = |name: &str, attempts: u64, failures: u64, rate: f64| json!({ "category": name, "attempts": attempts, "failures": failures, "rate": rate });
+    let path = format!("/api/grafana/failure-rates?{}", node_filter(1));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "overall": { "total_events": 5, "failed_events": 1, "failure_rate": 0.2 },
+            "by_category": [
+                category("block_authoring", 0, 0, 0.0),
+                category("tickets", 0, 0, 0.0),
+                category("work_packages", 3, 1, 1.0 / 3.0),
+                category("guarantees", 2, 0, 0.0),
+                category("shards", 0, 0, 0.0),
+                category("assurances", 0, 0, 0.0),
+            ],
+            "by_node": [{
+                "node_id": common::node_id_hex(1),
+                "total_events": 5,
+                "failures": 1,
+                "failure_rate": 0.2,
+            }],
+            "recent_failures": [{
+                "event_type": 92,
+                "event_name": "WorkPackageFailed",
+                "node_id": common::node_id_hex(1),
+                "timestamp": json_time(stage_at(submitted_at + SLOT_MICROS, Stage::Authorized)),
+                "reason": "authorization failed",
+            }],
+        })
+    );
+    assert_rejects_params(&server, "/api/grafana/failure-rates", &["event_type=92"]).await;
+}
+
 #[tokio::test]
 async fn test_grafana_sync_timeline() {
     let (server, telemetry, port, _store) = setup_test_api().await;
@@ -3461,6 +3776,42 @@ async fn test_grafana_sync_timeline() {
     );
 }
 
+/// A node filter follows that node alone. Whether node 2, three slots behind
+/// node 1, then counts as synced is left open: it depends on whether the
+/// network slot stays network-wide. Sync is measured from BestBlockChanged(11)
+/// only and in a fixed shape, so `core`, `event_types` and `group_by` are refused.
+#[tokio::test]
+#[ignore = "bug: sync-timeline ignores node, core, event_types and group_by"]
+async fn test_grafana_sync_timeline_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let slot = slot_at(rotation_start(1));
+    let reported_at = slot_start(slot) + millis(900);
+    let mut nodes = Vec::new();
+    for (node_id, best_slot) in [(1, slot), (2, slot - 3)] {
+        let mut node = connect_test_node(port, node_id, &telemetry).await;
+        let best_block = common::best_block_event_with_hash(
+            reported_at,
+            best_slot,
+            common::block_hash(best_slot),
+        );
+        send_events(&mut node, &[best_block]).await;
+        nodes.push(node);
+    }
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/sync-timeline?{}", node_filter(2));
+    assert_eq!(
+        single_bucket(&get_json(&server, &path).await)["total_nodes"],
+        1
+    );
+    assert_rejects_params(
+        &server,
+        "/api/grafana/sync-timeline",
+        &["core=3", "event_types=11", "group_by=node_id"],
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn test_grafana_connections_timeline() {
     let (server, telemetry, port, _store) = setup_test_api().await;
@@ -3493,6 +3844,42 @@ async fn test_grafana_connections_timeline() {
             >= 1,
         "should have connected nodes"
     );
+}
+
+/// A node filter counts only the peer links that node reported: node 2 lost
+/// one peer, node 1 two. The timeline has fixed event types and shape and peer
+/// links belong to no core, so `core`, `event_types` and `group_by` are refused.
+#[tokio::test]
+#[ignore = "bug: connections-timeline ignores node, core, event_types and group_by"]
+async fn test_grafana_connections_timeline_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let dropped_at = rotation_start(1);
+    let mut nodes = Vec::new();
+    for (node_id, peers) in [(1, vec![3, 4]), (2, vec![3])] {
+        let mut node = connect_test_node(port, node_id, &telemetry).await;
+        for (offset, peer) in (0..).zip(peers) {
+            let disconnected = common::disconnected_event(dropped_at + millis(offset), [peer; 32]);
+            send_events(&mut node, &[disconnected]).await;
+        }
+        nodes.push(node);
+    }
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/connections-timeline?{}", node_filter(2));
+    assert_eq!(
+        single_bucket(&get_json(&server, &path).await["timeline"]),
+        json!({
+            "connections": 0,
+            "disconnections": 1,
+            "active_nodes": 1,
+        })
+    );
+    assert_rejects_params(
+        &server,
+        "/api/grafana/connections-timeline",
+        &["core=3", "event_types=27", "group_by=node_id"],
+    )
+    .await;
 }
 
 /// One guarantee distributed cleanly: the guarantor builds it, sends it to one
@@ -3588,6 +3975,34 @@ async fn test_grafana_guarantees_clean_distribution_succeeds() {
     );
 }
 
+/// A node filter counts only that node's distribution steps: the guarantor's,
+/// without the validator's receiving. Each total has its own event type, so an
+/// event type is refused.
+#[tokio::test]
+#[ignore = "bug: guarantees ignores node and event_type"]
+async fn test_grafana_guarantees_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = distribute_one_guarantee(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/guarantees?{}", node_filter(1));
+    assert_eq!(
+        get_json(&server, &path).await["totals"],
+        json!({
+            "built": 1,
+            "sending": 1,
+            "send_failed": 0,
+            "sent": 1,
+            "distributed": 1,
+            "receiving": 0,
+            "receive_failed": 0,
+            "received": 0,
+            "discarded": 0,
+        })
+    );
+    assert_rejects_params(&server, "/api/grafana/guarantees", &["event_type=105"]).await;
+}
+
 /// A guarantor's row counts the guarantees it built on every core and lists
 /// those cores.
 #[tokio::test]
@@ -3622,6 +4037,54 @@ async fn test_grafana_guarantees_by_guarantor_primary_core_is_most_active() {
     );
     let json = get_json(&server, &path).await;
     assert_eq!(json["guarantors"][0]["primary_core"], 5);
+}
+
+/// Node and core filters narrow the guarantors to those that built guarantees
+/// on that node or core: guarantor 2 on core 5, guarantor 1 on core 3. The
+/// rows count GuaranteeBuilt(105) only, so an event type is refused.
+#[tokio::test]
+#[ignore = "bug: guarantees/by-guarantor ignores node, core and event_type"]
+async fn test_grafana_guarantees_by_guarantor_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_guarantees_in_one_slot(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let without_last_guarantee = |mut json: Value| {
+        for row in json["guarantors"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("last_guarantee");
+        }
+        json
+    };
+    let guarantor = |node_id: u8, core: u16| {
+        json!({
+            "guarantors": [{
+                "node_id": common::node_id_hex(node_id),
+                "primary_core": core,
+                "guarantee_count": 1,
+                "cores_active": [core],
+            }],
+            "total_guarantors": 1,
+        })
+    };
+    let path = format!("/api/grafana/guarantees/by-guarantor?{}", node_filter(2));
+    assert_eq!(
+        without_last_guarantee(get_json(&server, &path).await),
+        guarantor(2, 5)
+    );
+    let path = format!(
+        "/api/grafana/guarantees/by-guarantor?{}&core=3",
+        time_range_params()
+    );
+    assert_eq!(
+        without_last_guarantee(get_json(&server, &path).await),
+        guarantor(1, 3)
+    );
+    assert_rejects_params(
+        &server,
+        "/api/grafana/guarantees/by-guarantor",
+        &["event_type=105"],
+    )
+    .await;
 }
 
 /// Work-package totals: one submission that went through every stage on core 2.
@@ -3660,6 +4123,38 @@ async fn test_grafana_wp_stats() {
     );
 }
 
+/// A node filter counts only the work packages that node was submitted and
+/// received: guarantor 2's one, refined. The totals have fixed event types, so
+/// an event type is refused.
+#[tokio::test]
+#[ignore = "bug: wp-stats ignores node and event_type"]
+async fn test_grafana_wp_stats_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/wp-stats?{}", node_filter(2));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "totals": {
+                "submissions": 1,
+                "being_shared": 0,
+                "duplicates": 0,
+                "received": 1,
+                "authorized": 1,
+                "refined": 1,
+                "report_built": 0,
+                "guarantee_built": 0,
+                "distributed": 0,
+                "failed": 0,
+            },
+            "by_core": [{"core": 5, "count": 1}],
+        })
+    );
+    assert_rejects_params(&server, "/api/grafana/wp-stats", &["event_type=90"]).await;
+}
+
 /// Only nodes that built guarantees are listed, each with every guarantee it
 /// built across all of its cores.
 #[tokio::test]
@@ -3686,6 +4181,38 @@ async fn test_grafana_validators_cores_primary_core_is_most_active() {
     let path = format!("/api/grafana/validators/cores?{}", time_range_params());
     let json = get_json(&server, &path).await;
     assert_eq!(json[0]["primary_core"], 5);
+}
+
+/// Node and core filters narrow the list to the guarantors that built
+/// guarantees on that node or core. The rows count GuaranteeBuilt(105) only,
+/// so an event type is refused.
+#[tokio::test]
+#[ignore = "bug: validators/cores ignores node, core and event_type"]
+async fn test_grafana_validators_cores_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_guarantees_in_one_slot(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let validator = |node_id: u8, core: u16| {
+        json!([{
+            "node_id": common::node_id_hex(node_id),
+            "primary_core": core,
+            "guarantee_count": 1,
+        }])
+    };
+    let path = format!("/api/grafana/validators/cores?{}", node_filter(2));
+    assert_eq!(get_json(&server, &path).await, validator(2, 5));
+    let path = format!(
+        "/api/grafana/validators/cores?{}&core=3",
+        time_range_params()
+    );
+    assert_eq!(get_json(&server, &path).await, validator(1, 3));
+    assert_rejects_params(
+        &server,
+        "/api/grafana/validators/cores",
+        &["event_type=105"],
+    )
+    .await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3764,6 +4291,83 @@ async fn test_grafana_wp_active() {
         &json["stage_duration_percentiles"]["authorize_p50_ms"],
         100.0,
     );
+}
+
+/// Node and core filters narrow the list and every summary to the work
+/// packages that node received or that core worked on. Stages are fixed, so an
+/// event type is refused.
+#[tokio::test]
+#[ignore = "bug: wp-active ignores node, core and event_type"]
+async fn test_grafana_wp_active_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let overview = |json: Value| {
+        let stages: Vec<Value> = json["work_packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|wp| json!([wp["wp_hash"], wp["stage"]]))
+            .collect();
+        json!({
+            "stages": stages,
+            "summary": json["summary"],
+            "reached": json["reached"],
+            "failure_breakdown": json["failure_breakdown"],
+        })
+    };
+    let path = format!("/api/grafana/wp-active?{}", node_filter(2));
+    assert_eq!(
+        overview(get_json(&server, &path).await),
+        json!({
+            "stages": [[hex::encode(wp_hash(3)), 2]],
+            "summary": {
+                "total": 1,
+                "at_received": 0,
+                "at_authorized": 0,
+                "at_refined": 1,
+                "at_report_built": 0,
+                "at_guarantee_built": 0,
+            },
+            "reached": {
+                "received": 1,
+                "authorized": 1,
+                "refined": 1,
+                "report_built": 0,
+                "guarantee_built": 0,
+                "distributed": 0,
+                "failed": 0,
+            },
+            "failure_breakdown": [],
+        })
+    );
+    let path = format!("/api/grafana/wp-active?{}&core=3", time_range_params());
+    assert_eq!(
+        overview(get_json(&server, &path).await),
+        json!({
+            "stages": [[hex::encode(wp_hash(2)), 0], [hex::encode(wp_hash(1)), 5]],
+            "summary": {
+                "total": 2,
+                "at_received": 1,
+                "at_authorized": 0,
+                "at_refined": 0,
+                "at_report_built": 0,
+                "at_guarantee_built": 0,
+            },
+            "reached": {
+                "received": 2,
+                "authorized": 1,
+                "refined": 1,
+                "report_built": 1,
+                "guarantee_built": 1,
+                "distributed": 1,
+                "failed": 1,
+            },
+            "failure_breakdown": [{"reason": "authorization failed", "count": 1}],
+        })
+    );
+    assert_rejects_params(&server, "/api/grafana/wp-active", &["event_type=94"]).await;
 }
 
 /// Looking a work package up by hash returns its pipeline timeline and its
@@ -3855,6 +4459,51 @@ async fn test_grafana_blocks_summary() {
     );
 }
 
+/// A node filter counts only that node's block events: node 1 authored one
+/// block and imported the other. Blocks belong to no core and each total has
+/// its own event type, so `core` and `event_type` are refused.
+#[tokio::test]
+#[ignore = "bug: blocks/summary ignores node, core and event_type"]
+async fn test_grafana_blocks_summary_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let mut nodes = vec![
+        connect_test_node(port, 1, &telemetry).await,
+        connect_test_node(port, 2, &telemetry).await,
+    ];
+    let slot = slot_at(rotation_start(1));
+    send_block(&mut nodes, 1, slot).await;
+    send_block(&mut nodes, 2, slot + 1).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/blocks/summary?{}", node_filter(1));
+    let json = get_json(&server, &path).await;
+    assert_eq!(
+        json["totals"],
+        json!({
+            "authoring_started": 1,
+            "authoring_failed": 0,
+            "authored": 1,
+            "importing": 1,
+            "verification_failed": 0,
+            "verified": 0,
+            "execution_failed": 0,
+            "executed": 0,
+            "best_block_changes": 0,
+            "finalized_block_changes": 0,
+        })
+    );
+    assert_eq!(
+        json["authoring_by_node"],
+        json!([{"node_id": common::node_id_hex(1), "blocks_authored": 1}])
+    );
+    assert_rejects_params(
+        &server,
+        "/api/grafana/blocks/summary",
+        &["core=3", "event_type=42"],
+    )
+    .await;
+}
+
 /// Core metrics over a work package distributed 500 ms after reception and one
 /// that failed 100 ms after reception: half the processed work packages were
 /// refined; latency percentiles include the failed one at its failure, the
@@ -3894,6 +4543,37 @@ async fn test_grafana_core_metrics() {
     assert_approx(&json["p95_latency_ms"], 480.0);
     assert_approx(&json["average_completion_time_ms"], 500.0);
     assert_eq!(json["total_gas_used"], 700_000);
+}
+
+/// A node filter keeps only that node's work on the core: guarantor 2 never
+/// worked on core 3. The path already names the core and the metrics have
+/// fixed event types, so `core` and `event_type` are refused.
+#[tokio::test]
+#[ignore = "bug: cores/{core}/metrics ignores node, core and event_type"]
+async fn test_grafana_core_metrics_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/cores/3/metrics?{}", node_filter(2));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "core": 3,
+            "processing_efficiency_pct": 100.0,
+            "p50_latency_ms": null,
+            "p95_latency_ms": null,
+            "average_completion_time_ms": null,
+            "total_gas_used": 0,
+            "work_packages_processed": 0,
+        })
+    );
+    assert_rejects_params(
+        &server,
+        "/api/grafana/cores/3/metrics",
+        &["core=5", "event_type=94"],
+    )
+    .await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4082,6 +4762,29 @@ async fn test_grafana_core_validators() {
     );
 }
 
+/// A node filter keeps only that node among the core's validators: guarantor 2
+/// built no guarantee on core 3. The path already names the core and the list
+/// counts GuaranteeBuilt(105) only, so `core` and `event_type` are refused.
+#[tokio::test]
+#[ignore = "bug: cores/{core}/validators ignores node, core and event_type"]
+async fn test_grafana_core_validators_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_guarantees_in_one_slot(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let path = format!("/api/grafana/cores/3/validators?{}", node_filter(2));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({ "core": 3, "validators": [], "total_active": 0 })
+    );
+    assert_rejects_params(
+        &server,
+        "/api/grafana/cores/3/validators",
+        &["core=5", "event_type=105"],
+    )
+    .await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Phase 5: Execution metrics
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4134,6 +4837,60 @@ async fn test_grafana_execution_metrics() {
             ],
         })
     );
+}
+
+/// A node filter pools only that node's executions: guarantor 2 authorized and
+/// refined one work package and accumulated nothing. Phases have fixed event
+/// types and service execution carries no core, so `core` and `event_type`
+/// are refused.
+#[tokio::test]
+#[ignore = "bug: execution ignores node, core and event_type"]
+async fn test_grafana_execution_metrics_filters() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let phase = |count: u64, total_gas: u64, avg_gas: f64, avg_time_ns: f64, avg_load_ns: f64| {
+        json!({
+            "count": count,
+            "total_gas": total_gas,
+            "avg_gas": avg_gas,
+            "avg_time_ns": avg_time_ns,
+            "avg_load_ns": avg_load_ns,
+        })
+    };
+    let service =
+        |service_id: u32, phase: &str, total_gas: u64, avg_time_ns: f64, avg_load_ns: f64| {
+            json!({
+                "service_id": service_id,
+                "phase": phase,
+                "total_gas": total_gas,
+                "count": 1,
+                "avg_time_ns": avg_time_ns,
+                "avg_load_ns": avg_load_ns,
+            })
+        };
+    let path = format!("/api/grafana/execution?{}", node_filter(2));
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "authorization": phase(2, 100_000, 100_000.0, 200_000.0, 50_000.0),
+            "refinement": phase(2, 700_000, 350_000.0, 700_000.0, 100_000.0),
+            "accumulation": phase(0, 0, 0.0, 0.0, 0.0),
+            "by_service": [
+                service(10, "refinement", 500_000, 1_000_000.0, 100_000.0),
+                service(20, "refinement", 200_000, 400_000.0, 100_000.0),
+                service(10, "authorization", 100_000, 200_000.0, 50_000.0),
+                service(20, "authorization", 0, 0.0, 0.0),
+            ],
+        })
+    );
+    assert_rejects_params(
+        &server,
+        "/api/grafana/execution",
+        &["core=3", "event_type=101"],
+    )
+    .await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4618,6 +5375,14 @@ async fn test_grafana_bundle_latency() {
     );
 }
 
+/// Bundle latency histograms are kept per node, with no core to filter on.
+#[tokio::test]
+#[ignore = "bug: bundle-latency ignores core"]
+async fn test_grafana_bundle_latency_rejects_core() {
+    let (server, _telemetry, _port, _store) = setup_test_api().await;
+    assert_rejects_params(&server, "/api/grafana/bundle-latency", &["core=3"]).await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // DA Latency: Segment Fetching
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4793,6 +5558,14 @@ async fn test_grafana_segment_latency() {
     );
 }
 
+/// Segment latency histograms are kept per node, with no core to filter on.
+#[tokio::test]
+#[ignore = "bug: segment-latency ignores core"]
+async fn test_grafana_segment_latency_rejects_core() {
+    let (server, _telemetry, _port, _store) = setup_test_api().await;
+    assert_rejects_params(&server, "/api/grafana/segment-latency", &["core=3"]).await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // DA Latency: Preimage Transfer
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4901,4 +5674,12 @@ async fn test_grafana_preimage_latency() {
             "failed_count": 1,
         })
     );
+}
+
+/// Preimage latency histograms are kept per node, with no core to filter on.
+#[tokio::test]
+#[ignore = "bug: preimage-latency ignores core"]
+async fn test_grafana_preimage_latency_rejects_core() {
+    let (server, _telemetry, _port, _store) = setup_test_api().await;
+    assert_rejects_params(&server, "/api/grafana/preimage-latency", &["core=3"]).await;
 }
