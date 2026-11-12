@@ -4011,152 +4011,53 @@ async fn test_grafana_core_validators() {
 // Phase 5: Execution metrics
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Each phase pools its executions over services. Authorization reports one
+/// cost per work package, given to its first service: it counts a row per
+/// service but averages only the one with a cost. Refinement has one cost per
+/// work item and accumulation one per service.
 #[tokio::test]
 async fn test_grafana_execution_metrics() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Inject WP lifecycle: WPReceived → Authorized → Refined → BlockExecuted
-    // Test helpers have known values:
-    //   authorized_event: gas=100_000, elapsed_ns=200_000, load_ns=50_000
-    //   refined_event: 2 work items, gas=500_000 and 200_000, elapsed_ns=gas*2, load_ns=100_000
-    //   block_executed_event([(10, 5000), (20, 3000)]): elapsed_ns=gas*2, load_ns=1000
-    let events = vec![
-        common::wp_received_event(ts, 11000, 0),
-        common::authorized_event(ts + 1000, 11000),
-        common::refined_event(ts + 2000, 11000),
-        common::block_executed_event(ts + 3000, 1, &[(10, 5000), (20, 3000)]),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_accumulated_work_package(&mut node, rotation_start(1)).await;
     common::flush_all(&telemetry).await;
 
+    let phase = |count: u64, total_gas: u64, avg_gas: f64, avg_time_ns: f64, avg_load_ns: f64| {
+        json!({
+            "count": count,
+            "total_gas": total_gas,
+            "avg_gas": avg_gas,
+            "avg_time_ns": avg_time_ns,
+            "avg_load_ns": avg_load_ns,
+        })
+    };
+    let service =
+        |service_id: u32, phase: &str, total_gas: u64, avg_time_ns: f64, avg_load_ns: f64| {
+            json!({
+                "service_id": service_id,
+                "phase": phase,
+                "total_gas": total_gas,
+                "count": 1,
+                "avg_time_ns": avg_time_ns,
+                "avg_load_ns": avg_load_ns,
+            })
+        };
     let path = format!("/api/grafana/execution?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-
-    // Authorization phase (type 95): enricher maps to first service only
-    let auth = &json["authorization"];
-    assert!(
-        auth["count"].as_i64().unwrap() >= 1,
-        "should have authorization events"
-    );
-    assert!(
-        auth["avg_time_ns"].as_f64().unwrap() > 0.0,
-        "auth should have avg_time_ns"
-    );
-    assert!(
-        auth["avg_load_ns"].as_f64().unwrap() > 0.0,
-        "auth should have avg_load_ns"
-    );
-
-    // Refinement phase (type 101): per-work-item timing
-    let refine = &json["refinement"];
-    assert!(
-        refine["count"].as_i64().unwrap() >= 1,
-        "should have refinement events"
-    );
-    assert!(
-        refine["avg_time_ns"].as_f64().unwrap() > 0.0,
-        "refine should have avg_time_ns"
-    );
-    assert!(
-        refine["avg_load_ns"].as_f64().unwrap() > 0.0,
-        "refine should have avg_load_ns"
-    );
-
-    // Accumulation phase (type 47): 2 services
-    let accum = &json["accumulation"];
-    assert!(
-        accum["count"].as_i64().unwrap() >= 2,
-        "should have 2+ accumulation entries (services 10, 20)"
-    );
-    assert!(
-        accum["avg_time_ns"].as_f64().unwrap() > 0.0,
-        "accum should have avg_time_ns"
-    );
-    assert!(
-        accum["avg_load_ns"].as_f64().unwrap() > 0.0,
-        "accum should have avg_load_ns"
-    );
-
-    // Per-service breakdown: now includes all phases
-    let by_service = json["by_service"]
-        .as_array()
-        .expect("should have by_service array");
-
-    // Every entry should have a phase field
-    for entry in by_service {
-        let phase = entry["phase"].as_str().expect("entry missing phase");
-        assert!(
-            ["authorization", "refinement", "accumulation"].contains(&phase),
-            "unexpected phase: {}",
-            phase
-        );
-    }
-
-    // Accumulation: service 10 — gas=5000, elapsed_ns=10000, load_ns=1000
-    let accum_svc10 = by_service.iter().find(|s| {
-        s["service_id"].as_i64() == Some(10) && s["phase"].as_str() == Some("accumulation")
-    });
-    assert!(
-        accum_svc10.is_some(),
-        "should have accumulation for service 10"
-    );
-    let accum_svc10 = accum_svc10.unwrap();
-    assert_eq!(accum_svc10["total_gas"].as_i64().unwrap(), 5000);
-    assert!((accum_svc10["avg_time_ns"].as_f64().unwrap() - 10000.0).abs() < 1.0);
-    assert!((accum_svc10["avg_load_ns"].as_f64().unwrap() - 1000.0).abs() < 1.0);
-
-    // Accumulation: service 20 — gas=3000, elapsed_ns=6000, load_ns=1000
-    let accum_svc20 = by_service.iter().find(|s| {
-        s["service_id"].as_i64() == Some(20) && s["phase"].as_str() == Some("accumulation")
-    });
-    assert!(
-        accum_svc20.is_some(),
-        "should have accumulation for service 20"
-    );
-    let accum_svc20 = accum_svc20.unwrap();
-    assert_eq!(accum_svc20["total_gas"].as_i64().unwrap(), 3000);
-    assert!((accum_svc20["avg_time_ns"].as_f64().unwrap() - 6000.0).abs() < 1.0);
-
-    // Refinement and authorization should appear for enriched services
-    // (enricher maps WPReceived service_ids [10, 20] to Authorized and Refined)
-    let refine_entries: Vec<_> = by_service
-        .iter()
-        .filter(|s| s["phase"].as_str() == Some("refinement"))
-        .collect();
-    assert!(
-        !refine_entries.is_empty(),
-        "should have refinement entries in by_service"
-    );
-    // Refinement timing comes per work item
-    let refine_with_timing = refine_entries
-        .iter()
-        .any(|e| e["avg_time_ns"].as_f64().unwrap() > 0.0);
-    assert!(
-        refine_with_timing,
-        "at least one refinement entry should have timing"
-    );
-
-    let auth_entries: Vec<_> = by_service
-        .iter()
-        .filter(|s| s["phase"].as_str() == Some("authorization"))
-        .collect();
-    assert!(
-        !auth_entries.is_empty(),
-        "should have authorization entries in by_service"
-    );
-    // First service gets WP-level auth timing
-    let auth_with_timing = auth_entries
-        .iter()
-        .any(|e| e["avg_time_ns"].as_f64().unwrap() > 0.0);
-    assert!(
-        auth_with_timing,
-        "at least one authorization entry should have timing"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "authorization": phase(2, 100_000, 100_000.0, 200_000.0, 50_000.0),
+            "refinement": phase(2, 700_000, 350_000.0, 700_000.0, 100_000.0),
+            "accumulation": phase(2, 80_000, 40_000.0, 80_000.0, 1_000.0),
+            "by_service": [
+                service(10, "refinement", 500_000, 1_000_000.0, 100_000.0),
+                service(20, "refinement", 200_000, 400_000.0, 100_000.0),
+                service(10, "authorization", 100_000, 200_000.0, 50_000.0),
+                service(10, "accumulation", 50_000, 100_000.0, 1_000.0),
+                service(20, "accumulation", 30_000, 60_000.0, 1_000.0),
+                service(20, "authorization", 0, 0.0, 0.0),
+            ],
+        })
     );
 }
 
