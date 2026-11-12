@@ -1968,72 +1968,54 @@ async fn test_grafana_cores_detail_filters() {
 // Scenario H: Timeseries node & event_type filters
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Grouped by node, each node's events are counted together; a node filter
+/// counts only that node's. Event types can be named by id or by name, also
+/// in Grafana's `{a,b}` multi-select form.
 #[tokio::test]
 async fn test_grafana_timeseries_node_and_event_type_filters() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let events = vec![
-        common::wp_received_event(ts, 3000, 3),
-        common::wp_received_event(ts + 1000, 3001, 5),
-        common::best_block_event(ts + 2000, 100),
-        common::best_block_event(ts + 3000, 101),
-    ];
-    send_events(&mut stream, &events).await;
+    let _nodes = send_work_packages_on_two_cores(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
-    let node1_id = common::node_id_hex(1);
-
-    // group_by=node_id
-    let path = format!(
-        "/api/grafana/timeseries?{}&interval=1m&group_by=node_id",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    for entry in arr {
-        assert!(
-            entry.get("node_id").is_some(),
-            "entry missing node_id for group_by=node_id"
-        );
+    let timeseries = |params: &str| {
+        format!(
+            "/api/grafana/timeseries?{}&interval=1m&{params}",
+            time_range_params()
+        )
+    };
+    let mut counts_by_node = BTreeMap::new();
+    for row in get_json(&server, &timeseries("group_by=node_id"))
+        .await
+        .as_array()
+        .unwrap()
+    {
+        let node_id = row["node_id"].as_str().unwrap().to_string();
+        *counts_by_node.entry(node_id).or_default() += row["count"].as_i64().unwrap();
     }
-
-    // node filter
-    let path = format!(
-        "/api/grafana/timeseries?{}&interval=1m&node={}",
-        time_range_params(),
-        node1_id
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(
-        !arr.is_empty(),
-        "node-filtered timeseries should have results"
+    assert_eq!(
+        counts_by_node,
+        BTreeMap::from([(common::node_id_hex(1), 10), (common::node_id_hex(2), 4)])
     );
 
-    // event_types filter: only WPReceived (94) and BestBlockChanged (11)
-    let path = format!(
-        "/api/grafana/timeseries?{}&interval=1m&event_types=94,11",
-        time_range_params()
+    let node_2 = format!("node={}", common::node_id_hex(2));
+    assert_eq!(
+        counts_by(&get_json(&server, &timeseries(&node_2)).await, "event_type"),
+        BTreeMap::from([(90, 1), (94, 1), (95, 1), (101, 1)])
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    for entry in arr {
-        let et = entry["event_type"].as_i64().unwrap_or(-1);
-        assert!(
-            et == 94 || et == 11,
-            "expected only event_type 94 or 11, got {}",
-            et
-        );
-    }
+    assert_eq!(
+        counts_by(
+            &get_json(&server, &timeseries("event_types=WorkPackageFailed,94")).await,
+            "event_type"
+        ),
+        BTreeMap::from([(92, 1), (94, 3)])
+    );
+    assert_eq!(
+        counts_by(
+            &get_json(&server, &timeseries("event_types={90,Refined}")).await,
+            "event_type"
+        ),
+        BTreeMap::from([(90, 3), (101, 2)])
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2229,142 +2211,141 @@ async fn test_grafana_timeseries_core_filter() {
 // Generic raw events endpoint
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Each event of an `/events` page as `[event_type, ts, node_id]`.
+fn event_summaries(page: &Value) -> Vec<Value> {
+    page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| json!([event["event_type"], event["ts"], event["node_id"]]))
+        .collect()
+}
+
+/// `[event_type, ts, node_id]` of an event node `node_id` sent at `at`.
+fn event_summary(event_type: u8, at: u64, node_id: u8) -> Value {
+    json!([event_type, json_time(at), common::node_id_hex(node_id)])
+}
+
+/// Raw events carry their decoded payload: the failure gives the guarantor's
+/// reason and refers to the submission, guarantor 1's eighth event.
 #[tokio::test]
 async fn test_grafana_events_raw() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Send 3 WorkPackageFailed events with different reasons
-    let events = vec![
-        common::wp_received_event(ts, 5000, 0),
-        common::wp_failed_event_with_reason(ts + 1000, 5000, "out of gas"),
-        common::wp_received_event(ts + 2000, 5001, 0),
-        common::wp_failed_event_with_reason(ts + 3000, 5001, "out of gas"),
-        common::wp_received_event(ts + 4000, 5002, 0),
-        common::wp_failed_event_with_reason(ts + 5000, 5002, "invalid code"),
-    ];
-    send_events(&mut stream, &events).await;
+    let (_nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
-    // Query raw events for event_type=92 (WorkPackageFailed)
     let path = format!("/api/grafana/events?{}&event_types=92", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    // Response is now EventsSearchResponse {events: [...], pagination: {...}}
-    let arr = json["events"].as_array().expect("should have events array");
-    assert!(
-        arr.len() >= 3,
-        "expected at least 3 events, got {}",
-        arr.len()
-    );
-
-    // Pagination metadata
-    assert!(json["pagination"]["total"].as_i64().unwrap() >= 3);
-    assert!(json["pagination"]["offset"].as_i64() == Some(0));
-
-    // Each entry should have ts, node_id, event_type, data, created_at
-    for entry in arr {
-        assert!(entry["ts"].is_string(), "ts should be present");
-        assert!(entry["node_id"].is_string(), "node_id should be present");
-        assert_eq!(entry["event_type"].as_i64().unwrap(), 92);
-        assert!(entry["data"].is_object(), "data should be a JSON object");
-        assert!(
-            entry["created_at"].is_string(),
-            "created_at should be present"
-        );
-
-        // The data should contain WorkPackageFailed with a reason field
-        let wp_data = &entry["data"]["WorkPackageFailed"];
-        assert!(
-            wp_data["reason"].is_string(),
-            "data.WorkPackageFailed.reason should be a string"
-        );
-    }
-
-    // Verify reasons match
-    let reasons: Vec<&str> = arr
-        .iter()
-        .filter_map(|e| e["data"]["WorkPackageFailed"]["reason"].as_str())
-        .collect();
+    let page = get_json(&server, &path).await;
+    let failing_at = submitted_at + SLOT_MICROS;
     assert_eq!(
-        reasons.iter().filter(|&&r| r == "out of gas").count(),
-        2,
-        "should have 2 'out of gas' reasons"
+        event_summaries(&page),
+        [event_summary(
+            92,
+            stage_at(failing_at, Stage::Authorized),
+            1
+        )]
     );
+    let failure = &page["events"][0]["data"]["WorkPackageFailed"];
+    assert_eq!(failure["reason"], "authorization failed");
+    assert_eq!(failure["submission_or_share_id"], 7);
     assert_eq!(
-        reasons.iter().filter(|&&r| r == "invalid code").count(),
-        1,
-        "should have 1 'invalid code' reason"
+        page["pagination"],
+        json!({ "offset": 0, "limit": 500, "total": 1, "has_more": false })
     );
 }
 
-#[tokio::test]
-async fn test_grafana_events_missing_event_types() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    let events = vec![
-        common::wp_received_event(ts, 7000, 0),
-        common::best_block_event(ts + 1000, 200),
-    ];
-    send_events(&mut stream, &events).await;
-    common::flush_all(&telemetry).await;
-
-    // Missing event_types is now OK — returns all types
-    let path = format!("/api/grafana/events?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(
-        response.status_code(),
-        StatusCode::OK,
-        "should succeed without event_types (returns all types)"
-    );
-
-    let json: Value = response.json();
-    let arr = json["events"].as_array().expect("should have events array");
-    assert!(arr.len() >= 2, "should return events of multiple types");
-}
-
+/// Without event types every event is listed, newest first; `offset` and
+/// `limit` page through them, `total` counts all matches, and `limit` is
+/// capped at 2000. A node filter keeps only that node's 10 events.
 #[tokio::test]
 async fn test_grafana_events_with_limit() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Send 5 failed events
-    let mut events = Vec::new();
-    for i in 0..5 {
-        events.push(common::wp_received_event(ts + i * 2000, 6000 + i, 0));
-        events.push(common::wp_failed_event(ts + i * 2000 + 1000, 6000 + i));
-    }
-    send_events(&mut stream, &events).await;
+    let (_nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
-    // Query with limit=2
-    let path = format!(
-        "/api/grafana/events?{}&event_types=92&limit=2",
-        time_range_params()
+    let page = |params: &str| format!("/api/grafana/events?{}{params}", node_filter(1));
+    let failing_at = submitted_at + SLOT_MICROS;
+    let third_to_fifth = get_json(&server, &page("&limit=3&offset=2")).await;
+    assert_eq!(
+        event_summaries(&third_to_fifth),
+        [
+            event_summary(90, failing_at, 1),
+            event_summary(109, stage_at(submitted_at, Stage::Distributed), 1),
+            event_summary(105, stage_at(submitted_at, Stage::GuaranteeBuilt), 1),
+        ]
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+    assert_eq!(
+        third_to_fifth["pagination"],
+        json!({ "offset": 2, "limit": 3, "total": 10, "has_more": true })
+    );
 
-    let json: Value = response.json();
-    let arr = json["events"].as_array().expect("should have events array");
-    assert_eq!(arr.len(), 2, "should respect limit=2");
-    // Pagination should indicate more results exist
-    assert!(
-        json["pagination"]["has_more"].as_bool().unwrap(),
-        "should have more events"
+    let last = get_json(&server, &page("&limit=3&offset=8")).await;
+    assert_eq!(
+        event_summaries(&last),
+        [
+            event_summary(94, stage_at(submitted_at, Stage::Received), 1),
+            event_summary(90, submitted_at, 1),
+        ]
     );
-    assert!(
-        json["pagination"]["total"].as_i64().unwrap() >= 5,
-        "total should be >= 5"
+    assert_eq!(
+        last["pagination"],
+        json!({ "offset": 8, "limit": 3, "total": 10, "has_more": false })
     );
+
+    let path = format!("/api/grafana/events?{}&limit=5000", time_range_params());
+    let everything = get_json(&server, &path).await;
+    assert_eq!(
+        everything["pagination"],
+        json!({ "offset": 0, "limit": 2000, "total": 14, "has_more": false })
+    );
+}
+
+/// A work package hash, with or without `0x`, selects the events about that
+/// work package once its hash is known, from reception on.
+#[tokio::test]
+async fn test_grafana_events_filter_by_wp_hash() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let (_nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let at = |stage| stage_at(submitted_at, stage);
+    let hash = hex::encode(wp_hash(3));
+    let expected = [
+        event_summary(101, at(Stage::Refined), 2),
+        event_summary(95, at(Stage::Authorized), 2),
+        event_summary(94, at(Stage::Received), 2),
+    ];
+    for wp_hash_param in [hash.clone(), format!("0x{hash}")] {
+        let path = format!(
+            "/api/grafana/events?{}&wp_hash={wp_hash_param}",
+            time_range_params()
+        );
+        let page = get_json(&server, &path).await;
+        assert_eq!(event_summaries(&page), expected);
+        assert_eq!(page["pagination"]["total"], 3);
+    }
+}
+
+/// A core filter keeps the events attributed to the core: guarantor 2's work
+/// on core 5 from reception on.
+#[tokio::test]
+async fn test_grafana_events_filter_by_core() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let (_nodes, submitted_at) = send_work_packages_on_two_cores(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let at = |stage| stage_at(submitted_at, stage);
+    let path = format!("/api/grafana/events?{}&core=5", time_range_params());
+    let page = get_json(&server, &path).await;
+    assert_eq!(
+        event_summaries(&page),
+        [
+            event_summary(101, at(Stage::Refined), 2),
+            event_summary(95, at(Stage::Authorized), 2),
+            event_summary(94, at(Stage::Received), 2),
+        ]
+    );
+    assert_eq!(page["pagination"]["total"], 3);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4959,105 +4940,6 @@ async fn test_grafana_core_metrics_filters() {
 // ─────────────────────────────────────────────────────────────────────────────
 // Step 0: Gap-filling tests (from ui-migration-review-02.txt)
 // ─────────────────────────────────────────────────────────────────────────────
-
-#[tokio::test]
-async fn test_grafana_events_filter_by_node() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream1 = connect_test_node(port, 1, &telemetry).await;
-    let mut stream2 = connect_test_node(port, 2, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    send_events(&mut stream1, &[common::wp_received_event(ts, 10100, 0)]).await;
-    send_events(
-        &mut stream2,
-        &[common::wp_received_event(ts + 1000, 10101, 1)],
-    )
-    .await;
-    common::flush_all(&telemetry).await;
-
-    let node1_hex = common::node_id_hex(1);
-    let path = format!(
-        "/api/grafana/events?{}&event_types=94&node={}",
-        time_range_params(),
-        node1_hex
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let events = json["events"].as_array().expect("should have events");
-    assert!(!events.is_empty(), "should have events for node 1");
-    for e in events {
-        assert_eq!(
-            e["node_id"].as_str().unwrap(),
-            node1_hex,
-            "all events should be from node 1"
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_grafana_events_filter_by_core() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    send_events(
-        &mut stream,
-        &[
-            common::wp_received_event(ts, 10200, 5),
-            common::wp_received_event(ts + 1000, 10201, 7),
-        ],
-    )
-    .await;
-    common::flush_all(&telemetry).await;
-
-    let path = format!(
-        "/api/grafana/events?{}&event_types=94&core=5",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let events = json["events"].as_array().expect("should have events");
-    assert!(!events.is_empty(), "should have events for core 5");
-}
-
-#[tokio::test]
-async fn test_grafana_events_no_event_types_returns_all() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    send_events(
-        &mut stream,
-        &[
-            common::wp_received_event(ts, 10300, 0),
-            common::best_block_event(ts + 1000, 300),
-        ],
-    )
-    .await;
-    common::flush_all(&telemetry).await;
-
-    // No event_types param — should return all types
-    let path = format!("/api/grafana/events?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let events = json["events"].as_array().expect("should have events");
-    // Should have events of multiple types
-    let types: std::collections::HashSet<i64> = events
-        .iter()
-        .filter_map(|e| e["event_type"].as_i64())
-        .collect();
-    assert!(
-        types.len() >= 2,
-        "expected multiple event types, got {:?}",
-        types
-    );
-}
 
 /// The batch lookup returns exactly the requested work packages it knows,
 /// newest first, and skips unknown hashes.
