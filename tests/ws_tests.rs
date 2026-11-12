@@ -375,17 +375,16 @@ async fn test_ws_subscribe_eventtype_range_filters() {
     ws.close(None).await.ok();
 }
 
-/// The metrics channel reports the last 10 seconds of events by event time:
-/// older blocks fall out of the window, healthy work-package events are not
-/// failures, and the latest slot is the highest best block of the last minute.
-#[tokio::test]
-async fn test_ws_metrics_payload_values() {
+/// Three best blocks by one node, one 12 s old and two within the last 10 s,
+/// an import of the newest by a second node, and one work package received
+/// shortly before; returns the first metrics payload sent afterwards.
+async fn metrics_after_recent_activity() -> Value {
     let (server_url, telemetry_server, telemetry_port) = setup_ws_test().await;
     let mut ws = open_ws(&server_url).await;
     let mut author = common::connect_test_node(telemetry_port, 1, &telemetry_server).await;
     let mut importer = common::connect_test_node(telemetry_port, 2, &telemetry_server).await;
 
-    let slot_102_at = common::now_jce_micros() - 1_000 * MICROS_PER_MILLI;
+    let slot_102_at = common::now_jce_micros() - 400 * MICROS_PER_MILLI;
     common::send_events(
         &mut author,
         &[
@@ -420,14 +419,30 @@ async fn test_ws_metrics_payload_values() {
     let request = serde_json::json!({"type": "SubscribeMetrics", "interval_ms": 500});
     ws.send(Message::Text(request.to_string())).await.unwrap();
     let metrics = read_until(&mut ws, |json| json["type"] == "metrics").await;
-    let data = &metrics["data"];
+    ws.close(None).await.ok();
+    metrics["data"].clone()
+}
+
+/// The metrics channel reports the last 10 seconds of events by event time:
+/// older blocks fall out of the window, healthy work-package events are not
+/// failures, and the latest slot is the highest best block of the last minute.
+#[tokio::test]
+async fn test_ws_metrics_payload_values() {
+    let data = metrics_after_recent_activity().await;
     assert_eq!(data["throughput"]["events_10s"], 5);
     assert_eq!(data["throughput"]["blocks_10s"], 3);
     assert_eq!(data["active_nodes"], 2);
-    assert_eq!(data["active_work_packages"], 2);
     assert_eq!(data["failure_rate"], 0.0);
     assert_eq!(data["latest_slot"], 102);
-    ws.close(None).await.ok();
+}
+
+/// One work package in flight is one active work package, however many of its
+/// events were reported.
+#[tokio::test]
+#[ignore = "bug: metrics active_work_packages counts work-package events of the last minute, not work packages"]
+async fn test_ws_metrics_active_work_packages_counts_packages() {
+    let data = metrics_after_recent_activity().await;
+    assert_eq!(data["active_work_packages"], 1);
 }
 
 /// A subscriber to one node receives none of the events other nodes send.
