@@ -3034,6 +3034,9 @@ async fn test_grafana_bottlenecks_timeseries() {
 
 /// Guarantee propagation is measured from GuaranteeBuilt to each validator's
 /// GuaranteeReceived: three validators receiving it 100, 200 and 300 ms later.
+/// Per time bucket the delays are pooled in a histogram, and each percentile
+/// is the upper edge of its histogram bucket: 200 ms falls in 150-250 ms, 300
+/// ms in 250-500 ms.
 #[tokio::test]
 async fn test_grafana_guarantee_convergence() {
     let (server, telemetry, port, _store) = setup_test_api().await;
@@ -3089,8 +3092,15 @@ async fn test_grafana_guarantee_convergence() {
         time_range_params()
     );
     assert_eq!(
-        sum_field(&get_json(&server, &path).await, "sample_count"),
-        3
+        single_bucket(&get_json(&server, &path).await),
+        json!({
+            "p50_ms": 250,
+            "p75_ms": 500,
+            "p95_ms": 500,
+            "p99_ms": 500,
+            "p100_ms": 500,
+            "sample_count": 3,
+        })
     );
 }
 
@@ -3678,7 +3688,7 @@ async fn test_grafana_shard_latency_rejects_core() {
 
 /// Two guarantors on different cores build guarantees in the same slot: the
 /// slot summary counts both, the detail lists each with its two receivers, and
-/// a work-package filter narrows the detail to that work package's guarantee.
+/// a work-package or core filter narrows the detail to that one guarantee.
 #[tokio::test]
 async fn test_grafana_guarantee_convergence_multi_core_slot_summary() {
     let (server, telemetry, port, _store) = setup_test_api().await;
@@ -3710,6 +3720,15 @@ async fn test_grafana_guarantee_convergence_multi_core_slot_summary() {
         .collect();
     slots_cores_and_receivers.sort();
     assert_eq!(slots_cores_and_receivers, [(slot, 3, 2), (slot, 5, 2)]);
+
+    let path = format!(
+        "/api/grafana/guarantee-convergence/detail?core=5&{}",
+        time_range_params()
+    );
+    let core_5 = get_json(&server, &path).await;
+    assert_eq!(core_5.as_array().unwrap().len(), 1);
+    assert_eq!(core_5[0]["builder_node_id"], common::node_id_hex(2));
+    assert_eq!(core_5[0]["wp_hash"], hex::encode(wp_hash(2)));
 
     let path = format!(
         "/api/grafana/guarantee-convergence/detail?wp_hash={}&{}",
@@ -4640,34 +4659,57 @@ async fn test_grafana_wp_active_filters() {
     assert_rejects_params(&server, "/api/grafana/wp-active", &["event_type=94"]).await;
 }
 
-/// Looking a work package up by hash returns its pipeline timeline and its
-/// raw events in order; one still refining has no report or failure yet.
+/// Looking a work package up by hash, with or without `0x`, returns its
+/// pipeline timeline and the guarantor's events about it in time order; one
+/// still refining has no report or failure yet. An unknown hash has neither,
+/// and a hash that is not hex is refused.
 #[tokio::test]
 async fn test_grafana_wp_detail() {
     let (server, telemetry, port, _store) = setup_test_api().await;
     let mut node = connect_test_node(port, 1, &telemetry).await;
-    send_work_package(&mut node, rotation_start(1), 5, wp_hash(1), Stage::Refined).await;
+    let submitted_at = rotation_start(1);
+    send_work_package(&mut node, submitted_at, 5, wp_hash(1), Stage::Refined).await;
     common::flush_all(&telemetry).await;
 
     let hash = hex::encode(wp_hash(1));
     let json = get_json(&server, &format!("/api/grafana/wp/{hash}")).await;
-    let summary = &json["summary"];
-    assert_eq!(summary["wp_hash"], hash);
-    assert_eq!(summary["stage"], 2);
-    assert_eq!(summary["received_by"], 1);
-    assert_eq!(summary["guaranteed_by"], 0);
-    assert!(summary["received_at"].is_string());
-    assert!(summary["authorized_at"].is_string());
-    assert!(summary["refined_at"].is_string());
-    assert!(summary["report_built_at"].is_null());
-    assert!(summary["failed_at"].is_null());
-    let event_types: Vec<i64> = json["events"]
+    assert_eq!(
+        json["summary"],
+        wp_timeline(1, submitted_at, Stage::Refined)
+    );
+    let events: Vec<Value> = json["events"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|event| event["event_type"].as_i64().unwrap())
+        .map(|event| json!([event["event_type"], event["ts"], event["node_id"]]))
         .collect();
-    assert_eq!(event_types, [94, 95, 101]);
+    let event = |event_type: u8, stage: Stage| {
+        json!([
+            event_type,
+            json_time(stage_at(submitted_at, stage)),
+            common::node_id_hex(1)
+        ])
+    };
+    assert_eq!(
+        events,
+        [
+            event(94, Stage::Received),
+            event(95, Stage::Authorized),
+            event(101, Stage::Refined),
+        ]
+    );
+    assert_eq!(
+        get_json(&server, &format!("/api/grafana/wp/0x{hash}")).await,
+        json
+    );
+
+    let unknown = hex::encode(wp_hash(2));
+    assert_eq!(
+        get_json(&server, &format!("/api/grafana/wp/{unknown}")).await,
+        json!({ "summary": null, "events": [] })
+    );
+    let status = server.get("/api/grafana/wp/not-hex").await.status_code();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 /// Block totals count each lifecycle event once and credit the authored
