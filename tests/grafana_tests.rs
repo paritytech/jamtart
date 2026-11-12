@@ -2,8 +2,9 @@ mod common;
 
 use axum::http::StatusCode;
 use axum_test::TestServer;
-use common::{connect_test_node, send_events};
-use serde_json::Value;
+use common::{connect_test_node, send_events, TestNode};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tart_backend::api::{create_api_router, ApiState};
 use tart_backend::events::Event;
@@ -67,6 +68,282 @@ fn time_range_params() -> String {
         start.format("%Y-%m-%dT%H:%M:%SZ"),
         end.format("%Y-%m-%dT%H:%M:%SZ"),
     )
+}
+
+const SLOT_MICROS: u64 = 6_000_000;
+const MICROS_PER_MILLI: u64 = 1_000;
+const ROTATION_SLOTS: u64 = 10;
+const STAGE_MICROS: u64 = 100 * MICROS_PER_MILLI;
+const BUILDER: [u8; 32] = [0x50; 32];
+
+async fn get_json(server: &TestServer, path: &str) -> Value {
+    let response = server.get(path).await;
+    assert_eq!(response.status_code(), StatusCode::OK, "GET {path}");
+    response.json()
+}
+
+#[track_caller]
+fn assert_approx(actual: &Value, expected: f64) {
+    let actual = actual
+        .as_f64()
+        .unwrap_or_else(|| panic!("expected {expected}, got {actual}"));
+    assert!(
+        (actual - expected).abs() < 0.001,
+        "expected {expected}, got {actual}"
+    );
+}
+
+/// Sum of `field` over all rows, so rows split across time buckets add up.
+fn sum_field(rows: &Value, field: &str) -> i64 {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[field].as_i64().unwrap())
+        .sum()
+}
+
+/// Timeseries counts per value of the integer column `key`, summed over all time buckets.
+fn counts_by(rows: &Value, key: &str) -> BTreeMap<i64, i64> {
+    let mut counts = BTreeMap::new();
+    for row in rows.as_array().unwrap() {
+        *counts.entry(row[key].as_i64().unwrap()).or_default() += row["count"].as_i64().unwrap();
+    }
+    counts
+}
+
+/// When the 10-slot core rotation `rotations_ago` rotations before the current
+/// one began. A guarantor stays on one core for a whole rotation.
+fn rotation_start(rotations_ago: u64) -> u64 {
+    let current_rotation = common::now_jce_micros() / SLOT_MICROS / ROTATION_SLOTS;
+    (current_rotation - rotations_ago) * ROTATION_SLOTS * SLOT_MICROS
+}
+
+fn slot_at(ts: u64) -> u32 {
+    (ts / SLOT_MICROS) as u32
+}
+
+fn wp_hash(id: u8) -> [u8; 32] {
+    let mut hash = [0xCC; 32];
+    hash[0] = id;
+    hash
+}
+
+/// The hash of the work report built for the work package with hash `wp_hash`.
+fn report_hash(wp_hash: [u8; 32]) -> [u8; 32] {
+    let mut hash = [0xDD; 32];
+    hash[0] = wp_hash[0];
+    hash
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Stage {
+    Received,
+    Authorized,
+    Refined,
+    ReportBuilt,
+    GuaranteeBuilt,
+    Distributed,
+}
+
+/// When a work package submitted at `submitted_at` reaches `stage`; stages
+/// follow the submission 100 ms apart.
+fn stage_at(submitted_at: u64, stage: Stage) -> u64 {
+    submitted_at + (stage as u64 + 1) * STAGE_MICROS
+}
+
+/// Sends what a guarantor on `core` reports for one work package: its
+/// submission at `submitted_at`, then every pipeline stage up to `last`.
+/// Returns the submission's event id, which later events about the work
+/// package refer to.
+async fn send_work_package(
+    node: &mut TestNode,
+    submitted_at: u64,
+    core: u16,
+    hash: [u8; 32],
+    last: Stage,
+) -> u64 {
+    let submission_id =
+        send_events(node, &[common::wp_submission_event(submitted_at, BUILDER)]).await[0];
+    let at = |stage| stage_at(submitted_at, stage);
+    let built_at = at(Stage::GuaranteeBuilt);
+    let pipeline = [
+        (
+            Stage::Received,
+            common::wp_received_event_with_hash(at(Stage::Received), submission_id, core, hash),
+        ),
+        (
+            Stage::Authorized,
+            common::authorized_event(at(Stage::Authorized), submission_id),
+        ),
+        (
+            Stage::Refined,
+            common::refined_event(at(Stage::Refined), submission_id),
+        ),
+        (
+            Stage::ReportBuilt,
+            common::work_report_built_event_with_hash(
+                at(Stage::ReportBuilt),
+                submission_id,
+                report_hash(hash),
+            ),
+        ),
+        (
+            Stage::GuaranteeBuilt,
+            common::guarantee_built_event_with_hash(
+                built_at,
+                submission_id,
+                report_hash(hash),
+                slot_at(built_at),
+            ),
+        ),
+        (
+            Stage::Distributed,
+            common::guarantees_distributed_event(at(Stage::Distributed), submission_id),
+        ),
+    ];
+    let events: Vec<Event> = pipeline
+        .into_iter()
+        .filter(|(stage, _)| *stage <= last)
+        .map(|(_, event)| event)
+        .collect();
+    send_events(node, &events).await;
+    submission_id
+}
+
+/// `node`, a guarantor on `core` during the rotation starting at `rotation`,
+/// receives one work package per hash id, a slot apart. Returns their
+/// submission event ids.
+async fn receive_work_packages(
+    node: &mut TestNode,
+    rotation: u64,
+    core: u16,
+    hash_ids: &[u8],
+) -> Vec<u64> {
+    let mut submission_ids = Vec::new();
+    for (slot, id) in (0..).zip(hash_ids) {
+        let submitted_at = rotation + slot * SLOT_MICROS;
+        submission_ids
+            .push(send_work_package(node, submitted_at, core, wp_hash(*id), Stage::Received).await);
+    }
+    submission_ids
+}
+
+/// `node` receives, at `received_at`, the guarantee that node `guarantor`
+/// built at `built_at` for the work package with hash `wp_hash`.
+async fn receive_guarantee(
+    node: &mut TestNode,
+    guarantor: u8,
+    received_at: u64,
+    built_at: u64,
+    wp_hash: [u8; 32],
+) {
+    let receiving_started_at = received_at - 10 * MICROS_PER_MILLI;
+    let receiving_id = send_events(
+        node,
+        &[common::receiving_guarantee_event(
+            receiving_started_at,
+            [guarantor; 32],
+        )],
+    )
+    .await[0];
+    send_events(
+        node,
+        &[common::guarantee_received_event_with_id(
+            received_at,
+            receiving_id,
+            slot_at(built_at),
+            report_hash(wp_hash),
+        )],
+    )
+    .await;
+}
+
+/// `node` guarantees a work package with work items for services 10 and 20,
+/// then authors a block two slots later that accumulates it: 50_000 gas for
+/// service 10 and 30_000 for service 20.
+async fn send_accumulated_work_package(node: &mut TestNode, submitted_at: u64) {
+    send_work_package(node, submitted_at, 3, wp_hash(1), Stage::Distributed).await;
+    let slot = slot_at(submitted_at) + 2;
+    let authoring_at = u64::from(slot) * SLOT_MICROS;
+    let authoring_id = send_events(node, &[common::authoring_event(authoring_at, slot)]).await[0];
+    send_events(
+        node,
+        &[
+            common::authored_event_with_hash(
+                authoring_at + 400 * MICROS_PER_MILLI,
+                authoring_id,
+                common::block_hash(slot),
+            ),
+            common::block_executed_event(
+                authoring_at + 600 * MICROS_PER_MILLI,
+                authoring_id,
+                &[(10, 50_000), (20, 30_000)],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// Guarantors 1 (core 3) and 2 (core 5) build guarantees in the same slot;
+/// validators 3 and 4 receive both. Returns the connected nodes.
+async fn send_guarantees_in_one_slot(port: u16, telemetry: &Arc<TelemetryServer>) -> Vec<TestNode> {
+    let submitted_at = rotation_start(1);
+    let built_at = stage_at(submitted_at, Stage::GuaranteeBuilt);
+    let mut nodes = Vec::new();
+    for (guarantor_id, core) in [(1, 3), (2, 5)] {
+        let mut guarantor = connect_test_node(port, guarantor_id, telemetry).await;
+        let hash = wp_hash(guarantor_id);
+        send_work_package(
+            &mut guarantor,
+            submitted_at,
+            core,
+            hash,
+            Stage::GuaranteeBuilt,
+        )
+        .await;
+        nodes.push(guarantor);
+    }
+    for (validator_id, delays_millis) in [(3, [100, 150]), (4, [200, 250])] {
+        let mut validator = connect_test_node(port, validator_id, telemetry).await;
+        for (guarantor_id, delay_millis) in [1, 2].into_iter().zip(delays_millis) {
+            let received_at = built_at + delay_millis * MICROS_PER_MILLI;
+            let hash = wp_hash(guarantor_id);
+            receive_guarantee(&mut validator, guarantor_id, received_at, built_at, hash).await;
+        }
+        nodes.push(validator);
+    }
+    nodes
+}
+
+/// Guarantor 1 builds two guarantees on core 5 three rotations ago and one on
+/// core 3 in the last rotation; validator 2 receives each 100 ms after it was
+/// built. Returns the connected nodes.
+async fn send_guarantees_on_two_cores(
+    port: u16,
+    telemetry: &Arc<TelemetryServer>,
+) -> Vec<TestNode> {
+    let mut guarantor = connect_test_node(port, 1, telemetry).await;
+    let mut validator = connect_test_node(port, 2, telemetry).await;
+    let core_5_rotation = rotation_start(3);
+    let core_3_rotation = rotation_start(1);
+    for (submitted_at, core, id) in [
+        (core_5_rotation, 5, 1),
+        (core_5_rotation + SLOT_MICROS, 5, 2),
+        (core_3_rotation, 3, 3),
+    ] {
+        let hash = wp_hash(id);
+        send_work_package(
+            &mut guarantor,
+            submitted_at,
+            core,
+            hash,
+            Stage::GuaranteeBuilt,
+        )
+        .await;
+        let built_at = stage_at(submitted_at, Stage::GuaranteeBuilt);
+        receive_guarantee(&mut validator, 1, built_at + STAGE_MICROS, built_at, hash).await;
+    }
+    vec![guarantor, validator]
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -405,63 +682,35 @@ async fn test_grafana_blocks_contents_from_authored() {
 // Group 7: WP Funnel
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A work package that went through every guarantor stage counts once in each
+/// stage of the funnel and not as failed.
 #[tokio::test]
 async fn test_grafana_wp_funnel_with_full_pipeline() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    let sid: u64 = 5000;
-
-    let events = vec![
-        common::wp_received_event(ts, sid, 3),
-        common::authorized_event(ts + 100_000, sid),
-        common::refined_event(ts + 200_000, sid),
-        common::work_report_built_event(ts + 300_000, sid),
-        common::guarantee_built_event(ts + 400_000, sid),
-        common::guarantees_distributed_event(ts + 500_000, sid),
-    ];
-
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_work_package(
+        &mut node,
+        rotation_start(1),
+        3,
+        wp_hash(1),
+        Stage::Distributed,
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/wp-funnel?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    assert!(json.get("total").is_some(), "missing total");
-    assert!(json.get("received").is_some(), "missing received");
-    assert!(json.get("authorized").is_some(), "missing authorized");
-    assert!(json.get("refined").is_some(), "missing refined");
-    assert!(json.get("report_built").is_some(), "missing report_built");
-    assert!(
-        json.get("guarantee_built").is_some(),
-        "missing guarantee_built"
-    );
-    assert!(json.get("distributed").is_some(), "missing distributed");
-    assert!(json.get("failed").is_some(), "missing failed");
-
-    // Full pipeline: all stages should have >= 1
-    assert!(
-        json["received"].as_i64().unwrap_or(0) >= 1,
-        "expected received >= 1"
-    );
-    assert!(
-        json["authorized"].as_i64().unwrap_or(0) >= 1,
-        "expected authorized >= 1"
-    );
-    assert!(
-        json["refined"].as_i64().unwrap_or(0) >= 1,
-        "expected refined >= 1"
-    );
-    assert!(
-        json["guarantee_built"].as_i64().unwrap_or(0) >= 1,
-        "expected guarantee_built >= 1"
-    );
-    assert!(
-        json["distributed"].as_i64().unwrap_or(0) >= 1,
-        "expected distributed >= 1"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "total": 1,
+            "received": 1,
+            "authorized": 1,
+            "refined": 1,
+            "report_built": 1,
+            "guarantee_built": 1,
+            "distributed": 1,
+            "failed": 0,
+        })
     );
 }
 
@@ -469,69 +718,34 @@ async fn test_grafana_wp_funnel_with_full_pipeline() {
 // Group 8: Bottlenecks
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// With every stage taking 100 ms, each stage's median is 100 ms and the
+/// whole pipeline, reception to distribution, takes 500 ms.
 #[tokio::test]
 async fn test_grafana_bottlenecks_with_pipeline() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    let sid: u64 = 6000;
-
-    let events = vec![
-        common::wp_received_event(ts, sid, 5),
-        common::authorized_event(ts + 100_000, sid),
-        common::refined_event(ts + 200_000, sid),
-        common::work_report_built_event(ts + 300_000, sid),
-        common::guarantee_built_event(ts + 400_000, sid),
-        common::guarantees_distributed_event(ts + 500_000, sid),
-    ];
-
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_work_package(
+        &mut node,
+        rotation_start(1),
+        5,
+        wp_hash(1),
+        Stage::Distributed,
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/bottlenecks?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("bottlenecks should return an array");
-    assert!(!arr.is_empty(), "bottlenecks array should not be empty");
-    let entry = &arr[0];
-    assert!(entry.get("total_wps").is_some(), "missing total_wps");
-    assert!(entry.get("failed_wps").is_some(), "missing failed_wps");
-    assert!(entry.get("failure_rate").is_some(), "missing failure_rate");
-    assert!(entry.get("stage_timing").is_some(), "missing stage_timing");
-
+    let json = get_json(&server, &path).await;
+    assert_eq!(json.as_array().unwrap().len(), 1);
+    let entry = &json[0];
+    assert_eq!(entry["total_wps"], 1);
+    assert_eq!(entry["failed_wps"], 0);
+    assert_eq!(entry["failure_rate"], 0.0);
     let stage_timing = &entry["stage_timing"];
-    assert!(
-        stage_timing.get("authorize").is_some(),
-        "stage_timing missing authorize"
-    );
-    assert!(
-        stage_timing.get("refine").is_some(),
-        "stage_timing missing refine"
-    );
-    assert!(
-        stage_timing.get("report").is_some(),
-        "stage_timing missing report"
-    );
-    assert!(
-        stage_timing.get("guarantee").is_some(),
-        "stage_timing missing guarantee"
-    );
-    assert!(
-        stage_timing.get("distribute").is_some(),
-        "stage_timing missing distribute"
-    );
-    assert!(
-        stage_timing.get("pipeline_total").is_some(),
-        "stage_timing missing pipeline_total"
-    );
-
-    assert!(
-        entry["total_wps"].as_i64().unwrap_or(0) >= 1,
-        "expected total_wps >= 1"
-    );
+    for stage in ["authorize", "refine", "report", "guarantee", "distribute"] {
+        assert_approx(&stage_timing[stage]["p50_ms"], 100.0);
+    }
+    assert_approx(&stage_timing["pipeline_total"]["p50_ms"], 500.0);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -668,56 +882,79 @@ async fn test_grafana_cores_summary() {
 // Scenario A: Services pipeline
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Each work item counts its work package, refinement and refine gas for its
+/// own service; the work package's authorization gas goes to its first service
+/// only; accumulation comes per service from BlockExecuted.
 #[tokio::test]
 async fn test_grafana_services_pipeline() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // WPReceived carries service_ids [10, 20] in its work items
-    let events = vec![
-        common::wp_received_event(ts, 9000, 3),
-        common::authorized_event(ts + 100_000, 9000),
-        common::refined_event(ts + 200_000, 9000),
-        common::block_executed_event(ts + 300_000, 42, &[(10, 50_000), (20, 30_000)]),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_accumulated_work_package(&mut node, rotation_start(1)).await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/services?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([
+            {
+                "service_id": "0x0000000a",
+                "work_packages": 1,
+                "refinements": 1,
+                "refinement_gas": 500_000,
+                "authorizations": 1,
+                "authorization_gas": 100_000,
+                "executions": 1,
+                "execution_gas": 50_000,
+            },
+            {
+                "service_id": "0x00000014",
+                "work_packages": 1,
+                "refinements": 1,
+                "refinement_gas": 200_000,
+                "authorizations": 1,
+                "authorization_gas": 0,
+                "executions": 1,
+                "execution_gas": 30_000,
+            },
+        ])
+    );
+}
 
-    let json: Value = response.json();
-    let arr = json.as_array().expect("services should return an array");
+/// A work package that fails before authorization counts as one work package
+/// for each of its services, with no authorization, refinement or execution.
+#[tokio::test]
+async fn test_grafana_services_wp_failed_before_authorization() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let submitted_at = rotation_start(1);
+    let submission_id =
+        send_work_package(&mut node, submitted_at, 3, wp_hash(1), Stage::Received).await;
+    send_events(
+        &mut node,
+        &[common::wp_failed_event(
+            stage_at(submitted_at, Stage::Authorized),
+            submission_id,
+        )],
+    )
+    .await;
+    common::flush_all(&telemetry).await;
 
-    // Verify structure
-    for entry in arr {
-        assert!(
-            entry.get("service_id").is_some(),
-            "entry missing service_id"
-        );
-        assert!(
-            entry.get("work_packages").is_some(),
-            "entry missing work_packages"
-        );
-    }
-
-    // Check that services 10 and 20 appear as zero-padded hex strings
-    let svc10 = arr
-        .iter()
-        .find(|e| e["service_id"].as_str() == Some("0x0000000a"));
-    let svc20 = arr
-        .iter()
-        .find(|e| e["service_id"].as_str() == Some("0x00000014"));
-
-    assert!(svc10.is_some(), "expected entry for service 10");
-    assert!(svc20.is_some(), "expected entry for service 20");
-
-    assert!(
-        svc10.unwrap()["work_packages"].as_i64().unwrap_or(0) > 0,
-        "service 10 should have work_packages > 0"
+    let path = format!("/api/grafana/services?{}", time_range_params());
+    let only_received = |service_id: &str| {
+        json!({
+            "service_id": service_id,
+            "work_packages": 1,
+            "refinements": 0,
+            "refinement_gas": 0,
+            "authorizations": 0,
+            "authorization_gas": 0,
+            "executions": 0,
+            "execution_gas": 0,
+        })
+    };
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([only_received("0x0000000a"), only_received("0x00000014")])
     );
 }
 
@@ -725,242 +962,169 @@ async fn test_grafana_services_pipeline() {
 // Scenario B: Timeseries group_by=core
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Grouped by core, each core counts the work packages its guarantors received.
 #[tokio::test]
 async fn test_grafana_timeseries_group_by_core() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let events = vec![
-        common::wp_received_event(ts, 8100, 3),
-        common::wp_received_event(ts + 1000, 8101, 3),
-        common::wp_received_event(ts + 2000, 8102, 3),
-        common::wp_received_event(ts + 3000, 8103, 5),
-        common::wp_received_event(ts + 4000, 8104, 5),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut core_3_guarantor = connect_test_node(port, 1, &telemetry).await;
+    let mut core_5_guarantor = connect_test_node(port, 2, &telemetry).await;
+    let rotation = rotation_start(1);
+    receive_work_packages(&mut core_3_guarantor, rotation, 3, &[1, 2, 3]).await;
+    receive_work_packages(&mut core_5_guarantor, rotation, 5, &[4, 5]).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/timeseries?{}&interval=1m&group_by=core",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("timeseries should return an array");
-
-    // Entries should have a 'core' field
-    for entry in arr {
-        assert!(entry.get("core").is_some(), "entry missing core field");
-    }
-
-    // Both cores should appear
-    let cores: Vec<i64> = arr.iter().filter_map(|e| e["core"].as_i64()).collect();
-    assert!(cores.contains(&3), "expected core 3 in results");
-    assert!(cores.contains(&5), "expected core 5 in results");
+    let json = get_json(&server, &path).await;
+    assert_eq!(counts_by(&json, "core"), BTreeMap::from([(3, 3), (5, 2)]));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Scenario C: Block convergence multi-node
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Block propagation is measured from the author's Authored: how long the
+/// other nodes took to import the block and to make it their best block.
 #[tokio::test]
 async fn test_grafana_blocks_convergence_multi_node() {
     let (server, telemetry, port, _store) = setup_test_api().await;
+    let slot = slot_at(rotation_start(1)) + 1;
+    let hash = common::block_hash(slot);
+    let millis = |count: u64| count * MICROS_PER_MILLI;
+    let authored_at = u64::from(slot) * SLOT_MICROS + millis(900);
 
-    let ts = common::now_jce_micros();
-
-    // Node 1: authored + best block
-    let mut stream1 = connect_test_node(port, 1, &telemetry).await;
-    let events1 = vec![
-        common::authored_event(ts, 42),
-        common::best_block_event(ts + 1_000, 200),
-    ];
-    send_events(&mut stream1, &events1).await;
-
-    // Node 2: best block for same slot, later
-    let mut stream2 = connect_test_node(port, 2, &telemetry).await;
-    let events2 = vec![common::best_block_event(ts + 5_000, 200)];
-    send_events(&mut stream2, &events2).await;
-
-    // Node 3: best block for same slot, even later
-    let mut stream3 = connect_test_node(port, 3, &telemetry).await;
-    let events3 = vec![common::best_block_event(ts + 10_000, 200)];
-    send_events(&mut stream3, &events3).await;
-
+    let mut author = connect_test_node(port, 1, &telemetry).await;
+    let authoring_id = send_events(
+        &mut author,
+        &[common::authoring_event(authored_at - millis(800), slot)],
+    )
+    .await[0];
+    send_events(
+        &mut author,
+        &[
+            common::authored_event_with_hash(authored_at, authoring_id, hash),
+            common::best_block_event_with_hash(authored_at + millis(1), slot, hash),
+        ],
+    )
+    .await;
+    let mut importers = Vec::new();
+    for (node_id, delay) in [(2, 100), (3, 200), (4, 300)] {
+        let mut importer = connect_test_node(port, node_id, &telemetry).await;
+        send_events(
+            &mut importer,
+            &[
+                common::importing_event(authored_at + millis(delay - 50), slot, hash),
+                common::best_block_event_with_hash(authored_at + millis(delay), slot, hash),
+            ],
+        )
+        .await;
+        importers.push(importer);
+    }
     common::flush_all(&telemetry).await;
 
-    let path = format!("/api/grafana/blocks/convergence?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+    let convergence = |event_type: i64| {
+        format!(
+            "/api/grafana/blocks/convergence?event_type={event_type}&{}",
+            time_range_params()
+        )
+    };
+    let authored = get_json(&server, &convergence(42)).await;
+    assert_eq!(authored.as_array().unwrap().len(), 1);
+    assert_eq!(authored[0]["slot"], slot);
+    assert_eq!(authored[0]["node_count"], 1);
+    assert_eq!(authored[0]["p50_ms"], 0);
 
-    let json: Value = response.json();
-    let arr = json.as_array().expect("convergence should return an array");
+    let imported = get_json(&server, &convergence(43)).await;
+    assert_eq!(imported.as_array().unwrap().len(), 1);
+    assert_eq!(imported[0]["node_count"], 3);
+    assert_eq!(imported[0]["p50_ms"], 150);
+    assert_eq!(imported[0]["p100_ms"], 250);
 
-    // Should have convergence data for slot 200
-    if !arr.is_empty() {
-        for row in arr {
-            assert!(row.get("slot").is_some(), "row missing slot");
-            assert!(row.get("event_type").is_some(), "row missing event_type");
-            assert!(row.get("node_count").is_some(), "row missing node_count");
-            assert!(row.get("p50_ms").is_some(), "row missing p50_ms");
-            assert!(row.get("p99_ms").is_some(), "row missing p99_ms");
-            assert!(row.get("p100_ms").is_some(), "row missing p100_ms");
-        }
+    // The author switches its best block too, 1 ms after authoring it.
+    let best_block = get_json(&server, &convergence(11)).await;
+    assert_eq!(best_block.as_array().unwrap().len(), 1);
+    assert_eq!(best_block[0]["event_type"], 11);
+    assert_eq!(best_block[0]["node_count"], 4);
+    assert_eq!(best_block[0]["p50_ms"], 200);
+    assert_eq!(best_block[0]["p100_ms"], 300);
 
-        // Find slot 200
-        let slot200 = arr.iter().find(|r| r["slot"].as_i64() == Some(200));
-        if let Some(row) = slot200 {
-            assert!(
-                row["node_count"].as_i64().unwrap_or(0) >= 1,
-                "expected node_count >= 1 for slot 200"
-            );
-        }
-    }
-
-    // Test event_type filter: only BestBlockChanged (11)
-    let path = format!(
-        "/api/grafana/blocks/convergence?event_type=11&{}",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-    let arr = response
-        .json::<Value>()
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for row in &arr {
-        assert_eq!(
-            row["event_type"].as_i64(),
-            Some(11),
-            "event_type filter should return only type 11, got {:?}",
-            row["event_type"]
-        );
-    }
-
-    // Test event_type filter: only Authored (42)
-    let path = format!(
-        "/api/grafana/blocks/convergence?event_type=42&{}",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-    let arr = response
-        .json::<Value>()
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for row in &arr {
-        assert_eq!(
-            row["event_type"].as_i64(),
-            Some(42),
-            "event_type filter should return only type 42, got {:?}",
-            row["event_type"]
-        );
-    }
-
-    // Test event_type filter: non-existent type returns empty
-    let path = format!(
-        "/api/grafana/blocks/convergence?event_type=99&{}",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-    let arr = response
-        .json::<Value>()
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        arr.is_empty(),
-        "non-existent event_type should return empty array"
-    );
+    assert_eq!(get_json(&server, &convergence(99)).await, json!([]));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Scenario D: WP failure & partial pipeline
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Work packages that stall or fail count only up to the stage they reached;
+/// a failed one is listed with its reported reason.
 #[tokio::test]
 async fn test_grafana_wp_failure_partial_pipeline() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // WP A: full pipeline
-    let mut events = vec![
-        common::wp_received_event(ts, 1000, 3),
-        common::authorized_event(ts + 100_000, 1000),
-        common::refined_event(ts + 200_000, 1000),
-        common::work_report_built_event(ts + 300_000, 1000),
-        common::guarantee_built_event(ts + 400_000, 1000),
-        common::guarantees_distributed_event(ts + 500_000, 1000),
-    ];
-
-    // WP B: partial (stalls after refined)
-    events.push(common::wp_received_event(ts + 600_000, 1001, 3));
-    events.push(common::authorized_event(ts + 700_000, 1001));
-    events.push(common::refined_event(ts + 800_000, 1001));
-
-    // WP C: received then failed
-    events.push(common::wp_received_event(ts + 900_000, 1002, 3));
-    events.push(common::wp_failed_event(ts + 1_000_000, 1002));
-
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let rotation = rotation_start(1);
+    send_work_package(&mut node, rotation, 3, wp_hash(1), Stage::Distributed).await;
+    send_work_package(
+        &mut node,
+        rotation + SLOT_MICROS,
+        3,
+        wp_hash(2),
+        Stage::Refined,
+    )
+    .await;
+    let failed_submitted_at = rotation + 2 * SLOT_MICROS;
+    let failed_submission_id = send_work_package(
+        &mut node,
+        failed_submitted_at,
+        3,
+        wp_hash(3),
+        Stage::Received,
+    )
+    .await;
+    send_events(
+        &mut node,
+        &[common::wp_failed_event(
+            stage_at(failed_submitted_at, Stage::Authorized),
+            failed_submission_id,
+        )],
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
-    // wp-funnel assertions
-    let path = format!("/api/grafana/wp-funnel?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    assert!(
-        json["received"].as_i64().unwrap_or(0) >= 3,
-        "expected received >= 3"
-    );
-    assert!(
-        json["authorized"].as_i64().unwrap_or(0) >= 2,
-        "expected authorized >= 2"
-    );
-    assert!(
-        json["refined"].as_i64().unwrap_or(0) >= 2,
-        "expected refined >= 2"
-    );
-    assert!(
-        json["distributed"].as_i64().unwrap_or(0) >= 1,
-        "expected distributed >= 1"
-    );
-    assert!(
-        json["failed"].as_i64().unwrap_or(0) >= 1,
-        "expected failed >= 1"
+    let funnel_path = format!("/api/grafana/wp-funnel?{}", time_range_params());
+    assert_eq!(
+        get_json(&server, &funnel_path).await,
+        json!({
+            "total": 3,
+            "received": 3,
+            "authorized": 2,
+            "refined": 2,
+            "report_built": 1,
+            "guarantee_built": 1,
+            "distributed": 1,
+            "failed": 1,
+        })
     );
 
-    // bottlenecks assertions (returns array after wrapping for Infinity plugin)
-    let path = format!("/api/grafana/bottlenecks?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+    let bottlenecks_path = format!("/api/grafana/bottlenecks?{}", time_range_params());
+    let bottlenecks = get_json(&server, &bottlenecks_path).await;
+    assert_eq!(bottlenecks[0]["total_wps"], 3);
+    assert_eq!(bottlenecks[0]["failed_wps"], 1);
+    assert_approx(&bottlenecks[0]["failure_rate"], 0.333);
 
-    let json: Value = response.json();
-    let arr = json.as_array().expect("bottlenecks should return an array");
-    assert!(!arr.is_empty(), "bottlenecks array should not be empty");
-    let entry = &arr[0];
-    assert!(
-        entry["total_wps"].as_i64().unwrap_or(0) >= 3,
-        "expected total_wps >= 3"
-    );
-    assert!(
-        entry["failed_wps"].as_i64().unwrap_or(0) >= 1,
-        "expected failed_wps >= 1"
-    );
-    assert!(
-        entry["failure_rate"].as_f64().unwrap_or(0.0) > 0.0,
-        "expected failure_rate > 0"
+    let active_path = format!("/api/grafana/wp-active?{}", time_range_params());
+    let active = get_json(&server, &active_path).await;
+    let failed = active["work_packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|wp| wp["wp_hash"] == hex::encode(wp_hash(3)))
+        .expect("failed work package listed");
+    assert_eq!(failed["failure_reason"], "test failure");
+    assert_eq!(
+        active["failure_breakdown"],
+        json!([{"reason": "test failure", "count": 1}])
     );
 }
 
@@ -1370,106 +1534,79 @@ async fn test_grafana_services_timeseries_service_filter() {
     }
 }
 
+/// The per-service timeseries splits a service's gas into authorization,
+/// refinement and accumulation.
 #[tokio::test]
 async fn test_grafana_services_timeseries_gas_split() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // BlockExecuted carries per-service gas (event_type=47 → execution_gas)
-    let events = vec![common::block_executed_event(ts, 42, &[(10, 50_000)])];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_accumulated_work_package(&mut node, rotation_start(1)).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/services/timeseries?{}&interval=1m&service=10",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
-    // Should have execution_gas > 0 for service 10
-    if !arr.is_empty() {
-        let entry = &arr[0];
-        assert!(
-            entry["execution_gas"].as_i64().unwrap_or(0) > 0,
-            "execution_gas should be > 0 for BlockExecuted event"
-        );
+    let json = get_json(&server, &path).await;
+    for row in json.as_array().unwrap() {
+        assert_eq!(row["service_id"], "0x0000000a");
     }
+    assert_eq!(sum_field(&json, "work_packages"), 1);
+    assert_eq!(sum_field(&json, "authorization_gas"), 100_000);
+    assert_eq!(sum_field(&json, "refinement_gas"), 500_000);
+    assert_eq!(sum_field(&json, "execution_gas"), 50_000);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Timeseries with core filter
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A core filter keeps only the events on that core; events that belong to
+/// no core, such as best-block changes, are left out rather than counted.
 #[tokio::test]
 async fn test_grafana_timeseries_core_filter() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Send WP events for two different cores
-    // Core 3: received + failed
-    let events = vec![
-        common::wp_received_event(ts, 9000, 3),
-        common::wp_failed_event(ts + 1000, 9000),
-        common::wp_received_event(ts + 2000, 9001, 3),
-        common::wp_failed_event(ts + 3000, 9001),
-        // Core 5: received + failed
-        common::wp_received_event(ts + 4000, 9002, 5),
-        common::wp_failed_event(ts + 5000, 9002),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut core_3_guarantor = connect_test_node(port, 1, &telemetry).await;
+    let mut core_5_guarantor = connect_test_node(port, 2, &telemetry).await;
+    let rotation = rotation_start(1);
+    let failed_at = rotation + 5 * SLOT_MICROS;
+    let best_slot = slot_at(failed_at) + 1;
+    let best_slot_at = u64::from(best_slot) * SLOT_MICROS + 500 * MICROS_PER_MILLI;
+    for (node, core, hash_ids) in [
+        (&mut core_3_guarantor, 3, &[1, 2][..]),
+        (&mut core_5_guarantor, 5, &[3][..]),
+    ] {
+        let submission_ids = receive_work_packages(node, rotation, core, hash_ids).await;
+        let mut events: Vec<Event> = submission_ids
+            .into_iter()
+            .map(|submission_id| common::wp_failed_event(failed_at, submission_id))
+            .collect();
+        events.push(common::best_block_event_with_hash(
+            best_slot_at,
+            best_slot,
+            common::block_hash(best_slot),
+        ));
+        send_events(node, &events).await;
+    }
     common::flush_all(&telemetry).await;
 
-    // Query failures filtered to core 3
-    let path = format!(
-        "/api/grafana/timeseries?{}&interval=1m&group_by=event_type&event_types=92&core=3",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
-    // Should have data (core 3 had 2 WorkPackageFailed events)
-    let total_count: i64 = arr.iter().filter_map(|e| e["count"].as_i64()).sum();
-    assert_eq!(total_count, 2, "core 3 should have 2 failure events");
-
-    // Query failures for core 5
-    let path = format!(
-        "/api/grafana/timeseries?{}&interval=1m&group_by=event_type&event_types=92&core=5",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    let total_count: i64 = arr.iter().filter_map(|e| e["count"].as_i64()).sum();
-    assert_eq!(total_count, 1, "core 5 should have 1 failure event");
-
-    // Query without core filter — should get all 3
-    let path = format!(
-        "/api/grafana/timeseries?{}&interval=1m&group_by=event_type&event_types=92",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    let total_count: i64 = arr.iter().filter_map(|e| e["count"].as_i64()).sum();
-    assert!(
-        total_count >= 3,
-        "unfiltered should have at least 3 failure events, got {total_count}"
-    );
+    let path = |filter: &str| {
+        format!(
+            "/api/grafana/timeseries?{}&interval=1m&group_by=event_type&{filter}",
+            time_range_params()
+        )
+    };
+    let total_count = |json: Value| sum_field(&json, "count");
+    let failures_on_core_3 = get_json(&server, &path("event_types=92&core=3")).await;
+    assert_eq!(total_count(failures_on_core_3), 2);
+    let failures_on_core_5 = get_json(&server, &path("event_types=92&core=5")).await;
+    assert_eq!(total_count(failures_on_core_5), 1);
+    let all_failures = get_json(&server, &path("event_types=92")).await;
+    assert_eq!(total_count(all_failures), 3);
+    let all_best_blocks = get_json(&server, &path("event_types=11")).await;
+    assert_eq!(total_count(all_best_blocks), 2);
+    let best_blocks_on_core_3 = get_json(&server, &path("event_types=11&core=3")).await;
+    assert_eq!(total_count(best_blocks_on_core_3), 0);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2094,63 +2231,43 @@ async fn test_timeseries_group_by_core_with_pre_aggregated() {
     }
 }
 
+/// WorkPackageHashMapped(160) carries only a submission id; it is attributed
+/// to the core of that submission's work package, counted, and kept as a raw event.
 #[tokio::test]
-async fn test_event_services_dual_write_for_segments() {
-    let (_server, telemetry, port, store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // WPReceived(core=3, service_ids=[10,20]) provides enrichment context
-    // WorkPackageHashMapped(160) is both a SERVICE_EVENT_TYPE and a pre-aggregated type
-    let events = vec![
-        common::wp_received_event(ts, 8600, 3),
-        Event::WorkPackageHashMapped {
-            timestamp: ts + 1000,
-            submission_id: 8600,
-            work_package_hash: [0xCC; 32],
+async fn test_wp_hash_mapped_counted_and_attributed_to_core() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let submitted_at = rotation_start(1);
+    let submission_id =
+        send_work_package(&mut node, submitted_at, 3, wp_hash(1), Stage::Received).await;
+    send_events(
+        &mut node,
+        &[Event::WorkPackageHashMapped {
+            timestamp: stage_at(submitted_at, Stage::Authorized),
+            submission_id,
+            work_package_hash: wp_hash(1),
             segments_root: [0xDD; 32],
-        },
-    ];
-
-    send_events(&mut stream, &events).await;
+        }],
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
-    let pool = store.pool();
-
-    // Check event_services has rows for type 160 with service_ids 10 and 20
-    let es_rows: Vec<(i16, i32)> =
-        sqlx::query_as("SELECT event_type, service_id FROM event_services WHERE event_type = 160")
-            .fetch_all(pool)
-            .await
-            .expect("event_services query failed");
-
-    let service_ids: Vec<i32> = es_rows.iter().map(|r| r.1).collect();
-    assert!(
-        service_ids.contains(&10) && service_ids.contains(&20),
-        "expected service_ids [10, 20] in event_services, got {:?}",
-        service_ids
+    let timeseries_path = format!(
+        "/api/grafana/timeseries?{}&interval=1m&event_types=160",
+        time_range_params()
     );
+    let timeseries = get_json(&server, &timeseries_path).await;
+    assert_eq!(sum_counts_for_type(timeseries.as_array().unwrap(), 160), 1);
 
-    // Check segment_counts has row for type 160
-    let count: (i64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(event_count), 0)::BIGINT FROM segment_counts WHERE event_type = 160",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("segment_counts query failed");
-    assert!(count.0 > 0, "expected segment_counts row for type 160");
-
-    // After migration 020: all types write to ingested_raw_events (1h browsing store).
-    // Type 160 is now in BOTH segment_counts AND ingested_raw_events.
-    let raw: (i64,) =
-        sqlx::query_as("SELECT COUNT(*)::BIGINT FROM ingested_raw_events WHERE event_type = 160")
-            .fetch_one(pool)
-            .await
-            .expect("ingested_raw_events query failed");
-    assert!(
-        raw.0 > 0,
-        "type 160 should now be in ingested_raw_events (unified architecture)"
+    let events_path = format!(
+        "/api/grafana/events?{}&event_types=160&core=3",
+        time_range_params()
+    );
+    let events = get_json(&server, &events_path).await;
+    assert_eq!(events["pagination"]["total"], 1);
+    assert_eq!(
+        events["events"][0]["data"]["WorkPackageHashMapped"]["submission_id"],
+        submission_id
     );
 }
 
@@ -2278,113 +2395,65 @@ async fn test_grafana_bottlenecks_timeseries() {
 // Guarantee Convergence
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Guarantee propagation is measured from GuaranteeBuilt to each validator's
+/// GuaranteeReceived: three validators receiving it 100, 200 and 300 ms later.
 #[tokio::test]
 async fn test_grafana_guarantee_convergence() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-
-    // Node A: guarantor — sends GuaranteeBuilt(105) with work_report_hash=[0xBB; 32], slot=200
-    let mut stream_a = connect_test_node(port, 1, &telemetry).await;
-    let now = common::now_jce_micros();
-    let sid: u64 = 8000;
-
-    // First send WorkPackageReceived so enricher has context for GuaranteeBuilt
-    let events_a = vec![
-        common::wp_received_event(now, sid, 5),
-        common::guarantee_built_event(now + 100_000, sid), // built_at = now + 100ms
-    ];
-    send_events(&mut stream_a, &events_a).await;
-
-    // Nodes B, C, D: validators — send GuaranteeReceived(112)
-    let report_hash = [0xBB; 32]; // matches guarantee_built_event's hardcoded hash
-    let mut stream_b = connect_test_node(port, 2, &telemetry).await;
-    let mut stream_c = connect_test_node(port, 3, &telemetry).await;
-    let mut stream_d = connect_test_node(port, 4, &telemetry).await;
-
-    send_events(
-        &mut stream_b,
-        &[
-            common::guarantee_received_event(now + 200_000, 200, report_hash), // +100ms after built
-        ],
+    let mut guarantor = connect_test_node(port, 1, &telemetry).await;
+    let submitted_at = rotation_start(1);
+    send_work_package(
+        &mut guarantor,
+        submitted_at,
+        5,
+        wp_hash(1),
+        Stage::GuaranteeBuilt,
     )
     .await;
-    send_events(
-        &mut stream_c,
-        &[
-            common::guarantee_received_event(now + 300_000, 200, report_hash), // +200ms after built
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream_d,
-        &[
-            common::guarantee_received_event(now + 400_000, 200, report_hash), // +300ms after built
-        ],
-    )
-    .await;
-
+    let built_at = stage_at(submitted_at, Stage::GuaranteeBuilt);
+    let mut validators = Vec::new();
+    for (node_id, delay_millis) in [(2, 100), (3, 200), (4, 300)] {
+        let mut validator = connect_test_node(port, node_id, &telemetry).await;
+        let received_at = built_at + delay_millis * MICROS_PER_MILLI;
+        receive_guarantee(&mut validator, 1, received_at, built_at, wp_hash(1)).await;
+        validators.push(validator);
+    }
     common::flush_all(&telemetry).await;
 
-    // Test overview endpoint (per-slot summary)
     let path = format!("/api/grafana/guarantee-convergence?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+    let slots = get_json(&server, &path).await;
+    assert_eq!(slots.as_array().unwrap().len(), 1);
+    assert_eq!(slots[0]["slot"], slot_at(built_at));
+    assert_eq!(slots[0]["guarantee_count"], 1);
+    assert_eq!(slots[0]["p50_ms"], 200);
 
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "should have at least one slot");
-    let row = &arr[0];
-    assert_eq!(row["slot"].as_i64(), Some(200));
-    assert!(row["guarantee_count"].as_i64().unwrap_or(0) >= 1);
-    assert!(row["p50_ms"].is_number(), "expected p50_ms");
-
-    // Test detail endpoint (per-guarantee)
     let path = format!(
         "/api/grafana/guarantee-convergence/detail?{}",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+    let guarantees = get_json(&server, &path).await;
+    assert_eq!(guarantees.as_array().unwrap().len(), 1);
+    let guarantee = &guarantees[0];
+    assert_eq!(guarantee["slot"], slot_at(built_at));
+    assert_eq!(guarantee["core"], 5);
+    assert_eq!(guarantee["wp_hash"], hex::encode(wp_hash(1)));
+    assert_eq!(
+        guarantee["work_report_hash"],
+        hex::encode(report_hash(wp_hash(1)))
+    );
+    assert_eq!(guarantee["builder_node_id"], common::node_id_hex(1));
+    assert_eq!(guarantee["node_count"], 3);
+    assert_eq!(guarantee["p50_ms"], 200);
+    assert_eq!(guarantee["p99_ms"], 300);
+    assert_eq!(guarantee["p100_ms"], 300);
 
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "should have at least one guarantee");
-    let row = &arr[0];
-    assert_eq!(row["slot"].as_i64(), Some(200));
-    assert!(
-        row["node_count"].as_i64().unwrap_or(0) >= 3,
-        "expected node_count >= 3"
-    );
-    assert!(
-        row["work_report_hash"].is_string(),
-        "expected work_report_hash"
-    );
-    assert!(row["p50_ms"].is_number(), "expected p50_ms");
-    assert!(row["p99_ms"].is_number(), "expected p99_ms");
-    assert!(
-        row["builder_node_id"].is_string(),
-        "expected builder_node_id"
-    );
-
-    // Test interval mode — should return ConvergenceTimeseriesRow
     let path = format!(
         "/api/grafana/guarantee-convergence?{}&interval=1m",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "interval mode should have data");
-    let row = &arr[0];
-    assert!(row["ts"].is_string(), "expected ts in interval mode");
-    assert!(
-        row["sample_count"].as_i64().unwrap_or(0) > 0,
-        "expected sample_count > 0"
-    );
-    assert!(
-        row["p50_ms"].is_number(),
-        "expected p50_ms in interval mode"
+    assert_eq!(
+        sum_field(&get_json(&server, &path).await, "sample_count"),
+        3
     );
 }
 
@@ -2760,106 +2829,52 @@ async fn test_grafana_shard_latency_with_failure() {
 // Guarantee Convergence — multi-core slot summary
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Two guarantors on different cores build guarantees in the same slot: the
+/// slot summary counts both, the detail lists each with its two receivers, and
+/// a work-package filter narrows the detail to that work package's guarantee.
 #[tokio::test]
 async fn test_grafana_guarantee_convergence_multi_core_slot_summary() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let now = common::now_jce_micros();
-    let report_hash_a = [0xAA; 32];
-    let report_hash_b = [0xBB; 32];
-
-    // Node 1: guarantor A — builds guarantee with report_hash_a, slot=300, core=3
-    let mut stream_1 = connect_test_node(port, 1, &telemetry).await;
-    send_events(
-        &mut stream_1,
-        &[
-            common::wp_received_event(now, 9000, 3),
-            common::guarantee_built_event_with_hash(now + 100_000, 9000, report_hash_a, 300),
-        ],
-    )
-    .await;
-
-    // Node 2: guarantor B — builds guarantee with report_hash_b, slot=300, core=5
-    let mut stream_2 = connect_test_node(port, 2, &telemetry).await;
-    send_events(
-        &mut stream_2,
-        &[
-            common::wp_received_event(now, 9001, 5),
-            common::guarantee_built_event_with_hash(now + 100_000, 9001, report_hash_b, 300),
-        ],
-    )
-    .await;
-
-    // Nodes 3, 4: validators — receive both guarantees
-    let mut stream_3 = connect_test_node(port, 3, &telemetry).await;
-    let mut stream_4 = connect_test_node(port, 4, &telemetry).await;
-
-    send_events(
-        &mut stream_3,
-        &[
-            common::guarantee_received_event(now + 200_000, 300, report_hash_a),
-            common::guarantee_received_event(now + 250_000, 300, report_hash_b),
-        ],
-    )
-    .await;
-    send_events(
-        &mut stream_4,
-        &[
-            common::guarantee_received_event(now + 300_000, 300, report_hash_a),
-            common::guarantee_received_event(now + 350_000, 300, report_hash_b),
-        ],
-    )
-    .await;
-
+    let _nodes = send_guarantees_in_one_slot(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
-    // Overview: per-slot summary
     let path = format!("/api/grafana/guarantee-convergence?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+    let slots = get_json(&server, &path).await;
+    assert_eq!(slots.as_array().unwrap().len(), 1);
+    assert_eq!(slots[0]["guarantee_count"], 2);
 
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
-    // Find slot 300
-    let slot300 = arr.iter().find(|r| r["slot"].as_i64() == Some(300));
-    assert!(slot300.is_some(), "expected data for slot 300");
-    let row = slot300.unwrap();
-    assert!(
-        row["guarantee_count"].as_i64().unwrap_or(0) >= 2,
-        "expected guarantee_count >= 2 for two different report hashes"
-    );
-
-    // Detail: per-guarantee
     let path = format!(
         "/api/grafana/guarantee-convergence/detail?{}",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-
-    // Should have entries for both report hashes in slot 300
-    let slot300_entries: Vec<&Value> = arr
+    let slot = slots[0]["slot"].as_i64().unwrap();
+    let mut slots_cores_and_receivers: Vec<(i64, i64, i64)> = get_json(&server, &path)
+        .await
+        .as_array()
+        .unwrap()
         .iter()
-        .filter(|r| r["slot"].as_i64() == Some(300))
+        .map(|row| {
+            (
+                row["slot"].as_i64().unwrap(),
+                row["core"].as_i64().unwrap(),
+                row["node_count"].as_i64().unwrap(),
+            )
+        })
         .collect();
-    assert!(
-        slot300_entries.len() >= 2,
-        "expected at least 2 detail entries for slot 300, got {}",
-        slot300_entries.len()
-    );
+    slots_cores_and_receivers.sort();
+    assert_eq!(slots_cores_and_receivers, [(slot, 3, 2), (slot, 5, 2)]);
 
-    // Each should have node_count >= 2 (two validators received each guarantee)
-    for entry in &slot300_entries {
-        assert!(
-            entry["node_count"].as_i64().unwrap_or(0) >= 2,
-            "expected node_count >= 2, got {:?}",
-            entry["node_count"]
-        );
-    }
+    let path = format!(
+        "/api/grafana/guarantee-convergence/detail?wp_hash={}&{}",
+        hex::encode(wp_hash(1)),
+        time_range_params()
+    );
+    let filtered = get_json(&server, &path).await;
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(
+        filtered[0]["work_report_hash"],
+        hex::encode(report_hash(wp_hash(1)))
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3093,374 +3108,416 @@ async fn test_grafana_connections_timeline() {
     );
 }
 
+/// Guarantee totals count each distribution step once: the guarantor builds the
+/// guarantee, sends it to one validator and finishes distributing; the
+/// validator receives it.
 #[tokio::test]
 async fn test_grafana_guarantees() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Full guarantee pipeline: WPReceived → GuaranteeBuilt → SendingGuarantee → GuaranteeSent
-    let events = vec![
-        common::wp_received_event(ts, 9200, 5),
-        common::guarantee_built_event(ts + 1000, 9200),
-        common::sending_guarantee_event(ts + 2000, 1),
-        common::guarantee_sent_event(ts + 3000, 1),
-        // Also inject a receive event
-        common::guarantee_received_event(ts + 4000, 50, [0xAA; 32]),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut guarantor = connect_test_node(port, 1, &telemetry).await;
+    let mut validator = connect_test_node(port, 2, &telemetry).await;
+    let submitted_at = rotation_start(1);
+    let submission_id = send_work_package(
+        &mut guarantor,
+        submitted_at,
+        5,
+        wp_hash(1),
+        Stage::ReportBuilt,
+    )
+    .await;
+    let built_at = stage_at(submitted_at, Stage::GuaranteeBuilt);
+    let millis = |count: u64| count * MICROS_PER_MILLI;
+    let built_id = send_events(
+        &mut guarantor,
+        &[common::guarantee_built_event_with_hash(
+            built_at,
+            submission_id,
+            report_hash(wp_hash(1)),
+            slot_at(built_at),
+        )],
+    )
+    .await[0];
+    let sending_id = send_events(
+        &mut guarantor,
+        &[common::sending_guarantee_event_to(
+            built_at + millis(10),
+            built_id,
+            [2; 32],
+        )],
+    )
+    .await[0];
+    receive_guarantee(
+        &mut validator,
+        1,
+        built_at + millis(50),
+        built_at,
+        wp_hash(1),
+    )
+    .await;
+    send_events(
+        &mut guarantor,
+        &[
+            common::guarantee_sent_event(built_at + millis(60), sending_id),
+            common::guarantees_distributed_event(built_at + millis(100), submission_id),
+        ],
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/guarantees?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let totals = &json["totals"];
-    assert!(
-        totals["built"].as_i64().unwrap() >= 1,
-        "should have GuaranteeBuilt"
+    assert_eq!(
+        get_json(&server, &path).await["totals"],
+        json!({
+            "built": 1,
+            "sending": 1,
+            "send_failed": 0,
+            "sent": 1,
+            "distributed": 1,
+            "receiving": 1,
+            "receive_failed": 0,
+            "received": 1,
+            "discarded": 0,
+        })
     );
-    assert!(
-        totals["sending"].as_i64().unwrap() >= 1,
-        "should have SendingGuarantee"
-    );
-    assert!(
-        totals["sent"].as_i64().unwrap() >= 1,
-        "should have GuaranteeSent"
-    );
-    assert!(
-        totals["received"].as_i64().unwrap() >= 1,
-        "should have GuaranteeReceived"
-    );
-
-    // Success rates
-    assert!(json["success_rates"]["send_success_rate"].as_f64().unwrap() > 0.0);
 }
 
+/// A guarantor's row counts the guarantees it built on every core, lists those
+/// cores, and labels it with the lowest one however its work was spread.
 #[tokio::test]
 async fn test_grafana_guarantees_by_guarantor() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Create a WP lifecycle that populates guarantee_convergence
-    let events = vec![
-        common::wp_received_event(ts, 9300, 7),
-        common::guarantee_built_event_with_hash(ts + 1000, 9300, [0xEE; 32], 50),
-        common::guarantee_received_event(ts + 2000, 50, [0xEE; 32]),
-    ];
-    send_events(&mut stream, &events).await;
+    let _nodes = send_guarantees_on_two_cores(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
     let path = format!(
         "/api/grafana/guarantees/by-guarantor?{}",
         time_range_params()
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    assert!(
-        json["total_guarantors"].as_i64().unwrap() >= 0,
-        "should have total_guarantors"
-    );
-    assert!(
-        json["guarantors"].is_array(),
-        "should have guarantors array"
-    );
+    let json = get_json(&server, &path).await;
+    assert_eq!(json["total_guarantors"], 1);
+    let guarantor = &json["guarantors"][0];
+    assert_eq!(guarantor["node_id"], common::node_id_hex(1));
+    assert_eq!(guarantor["guarantee_count"], 3);
+    assert_eq!(guarantor["cores_active"], json!([3, 5]));
+    assert_eq!(guarantor["primary_core"], 3);
 }
 
+/// Work-package totals: one submission that went through every stage on core 2.
 #[tokio::test]
 async fn test_grafana_wp_stats() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Full WP lifecycle
-    let events = vec![
-        common::wp_received_event(ts, 9400, 2),
-        common::authorized_event(ts + 1000, 9400),
-        common::refined_event(ts + 2000, 9400),
-        common::work_report_built_event(ts + 3000, 9400),
-        common::guarantee_built_event(ts + 4000, 9400),
-        common::guarantees_distributed_event(ts + 5000, 9400),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_work_package(
+        &mut node,
+        rotation_start(1),
+        2,
+        wp_hash(1),
+        Stage::Distributed,
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/wp-stats?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let totals = &json["totals"];
-    assert!(
-        totals["received"].as_i64().unwrap() >= 1,
-        "should have received WPs"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!({
+            "totals": {
+                "submissions": 1,
+                "being_shared": 0,
+                "duplicates": 0,
+                "received": 1,
+                "authorized": 1,
+                "refined": 1,
+                "report_built": 1,
+                "guarantee_built": 1,
+                "distributed": 1,
+                "failed": 0,
+            },
+            "by_core": [{"core": 2, "count": 1}],
+        })
     );
-    assert!(
-        totals["authorized"].as_i64().unwrap() >= 1,
-        "should have authorized WPs"
-    );
-    assert!(
-        totals["refined"].as_i64().unwrap() >= 1,
-        "should have refined WPs"
-    );
-    assert!(
-        totals["distributed"].as_i64().unwrap() >= 1,
-        "should have distributed WPs"
-    );
-
-    // By core
-    let by_core = json["by_core"].as_array().expect("should have by_core");
-    assert!(!by_core.is_empty(), "should have core breakdown");
 }
 
+/// Only nodes that built guarantees are listed, each with every guarantee it
+/// built across all of its cores.
 #[tokio::test]
 async fn test_grafana_validators_cores() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Create guarantee activity so convergence tracker has data
-    let events = vec![
-        common::wp_received_event(ts, 9500, 4),
-        common::guarantee_built_event_with_hash(ts + 1000, 9500, [0xFF; 32], 60),
-        common::guarantee_received_event(ts + 2000, 60, [0xFF; 32]),
-    ];
-    send_events(&mut stream, &events).await;
+    let _nodes = send_guarantees_on_two_cores(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/validators/cores?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    // May be empty if convergence tracker hasn't flushed — that's OK for this test
-    // The endpoint itself works and returns the right shape
-    for row in arr {
-        assert!(row["node_id"].is_string(), "should have node_id");
-        assert!(
-            row["guarantee_count"].is_number(),
-            "should have guarantee_count"
-        );
-    }
+    let json = get_json(&server, &path).await;
+    assert_eq!(json.as_array().unwrap().len(), 1);
+    assert_eq!(json[0]["node_id"], common::node_id_hex(1));
+    assert_eq!(json[0]["guarantee_count"], 3);
 }
 
+/// Each component scores its success share: one of two received work packages
+/// failed (66.67, unhealthy) while blocks, data availability, connectivity and
+/// throughput are clean, so the overall mean is 93.33 and healthy.
 #[tokio::test]
 async fn test_grafana_network_health() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Mix of success and failure events for health scoring
-    let events = vec![
-        common::wp_received_event(ts, 9600, 0),
-        common::wp_received_event(ts + 1000, 9601, 0),
-        common::wp_failed_event(ts + 2000, 9600),
-        common::authoring_event(ts + 3000, 80),
-        common::authored_event(ts + 4000, 1),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let rotation = rotation_start(1);
+    let received = receive_work_packages(&mut node, rotation, 3, &[1, 2]).await;
+    let slot = slot_at(rotation) + 3;
+    let authoring_at = u64::from(slot) * SLOT_MICROS;
+    let authoring_id =
+        send_events(&mut node, &[common::authoring_event(authoring_at, slot)]).await[0];
+    send_events(
+        &mut node,
+        &[
+            common::wp_failed_event(authoring_at + 100 * MICROS_PER_MILLI, received[1]),
+            common::authored_event_with_hash(
+                authoring_at + 400 * MICROS_PER_MILLI,
+                authoring_id,
+                common::block_hash(slot),
+            ),
+        ],
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/network-health?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    assert!(
-        json["health_score"].as_f64().is_some(),
-        "should have health_score"
+    let json = get_json(&server, &path).await;
+    let components = json["components"].as_array().unwrap();
+    let statuses: Vec<(&str, &str)> = components
+        .iter()
+        .map(|component| {
+            (
+                component["name"].as_str().unwrap(),
+                component["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ("block_production", "healthy"),
+            ("work_packages", "unhealthy"),
+            ("data_availability", "healthy"),
+            ("connectivity", "healthy"),
+            ("event_throughput", "healthy"),
+        ]
     );
-    assert!(
-        json["overall_health"].is_string(),
-        "should have overall_health"
-    );
-
-    let components = json["components"]
-        .as_array()
-        .expect("should have components");
-    assert_eq!(components.len(), 5, "should have 5 health components");
-    for comp in components {
-        assert!(comp["name"].is_string(), "component should have name");
-        assert!(
-            comp["score"].as_f64().is_some(),
-            "component should have score"
-        );
-        assert!(comp["status"].is_string(), "component should have status");
+    let expected_scores = [100.0, 66.667, 100.0, 100.0, 100.0];
+    for (component, expected) in components.iter().zip(expected_scores) {
+        assert_approx(&component["score"], expected);
     }
+    assert_approx(&json["health_score"], 93.333);
+    assert_eq!(json["overall_health"], "healthy");
+    assert_eq!(json["alerts"], json!([]));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Phase 4: Moderate endpoint tests
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Each work package shows the furthest stage it reached, newest first; the
+/// summary counts where they stopped, `reached` counts every stage they
+/// passed, and both authorized work packages took 100 ms to authorize.
 #[tokio::test]
 async fn test_grafana_wp_active() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // 2 active WPs (received but not distributed), 1 completed
-    let events = vec![
-        common::wp_received_event(ts, 9700, 0),
-        common::authorized_event(ts + 1000, 9700),
-        common::wp_received_event(ts + 2000, 9701, 1),
-        common::wp_received_event(ts + 3000, 9702, 2),
-        common::authorized_event(ts + 4000, 9702),
-        common::refined_event(ts + 5000, 9702),
-        common::work_report_built_event(ts + 6000, 9702),
-        common::guarantee_built_event(ts + 7000, 9702),
-        common::guarantees_distributed_event(ts + 8000, 9702), // completed
-    ];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let rotation = rotation_start(1);
+    for (slot, id, last) in [
+        (0, 1, Stage::Authorized),
+        (1, 2, Stage::Received),
+        (2, 3, Stage::Distributed),
+    ] {
+        send_work_package(
+            &mut node,
+            rotation + slot * SLOT_MICROS,
+            3,
+            wp_hash(id),
+            last,
+        )
+        .await;
+    }
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/wp-active?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let wps = json["work_packages"]
+    let json = get_json(&server, &path).await;
+    let stages: Vec<(String, i64)> = json["work_packages"]
         .as_array()
-        .expect("should have work_packages");
-    // All 3 WPs should appear (no filter on distributed/failed — matches legacy behavior)
-    assert!(
-        wps.len() >= 3,
-        "expected >= 3 WPs (all recent, not just in-flight), got {}",
-        wps.len()
+        .unwrap()
+        .iter()
+        .map(|wp| {
+            (
+                wp["wp_hash"].as_str().unwrap().to_string(),
+                wp["stage"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            (hex::encode(wp_hash(3)), 5),
+            (hex::encode(wp_hash(2)), 0),
+            (hex::encode(wp_hash(1)), 1),
+        ]
     );
-
-    // Summary should count all WPs
-    assert!(json["summary"]["total"].as_i64().unwrap() >= 3);
-
-    // Reached — all 3 received, but only the completed one reached distributed
-    assert!(json["reached"]["received"].as_i64().unwrap() >= 3);
-
-    // Stage durations (may be null if not enough data — just check structure)
-    assert!(json["stage_duration_percentiles"].is_object());
+    assert_eq!(
+        json["summary"],
+        json!({
+            "total": 3,
+            "at_received": 1,
+            "at_authorized": 1,
+            "at_refined": 0,
+            "at_report_built": 0,
+            "at_guarantee_built": 0,
+        })
+    );
+    assert_eq!(
+        json["reached"],
+        json!({
+            "received": 3,
+            "authorized": 2,
+            "refined": 1,
+            "report_built": 1,
+            "guarantee_built": 1,
+            "distributed": 1,
+            "failed": 0,
+        })
+    );
+    assert_approx(
+        &json["stage_duration_percentiles"]["authorize_p50_ms"],
+        100.0,
+    );
 }
 
+/// Looking a work package up by hash returns its pipeline timeline and its
+/// raw events in order; one still refining has no report or failure yet.
 #[tokio::test]
 async fn test_grafana_wp_detail() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let events = vec![
-        common::wp_received_event(ts, 9800, 5),
-        common::authorized_event(ts + 1000, 9800),
-        common::refined_event(ts + 2000, 9800),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    send_work_package(&mut node, rotation_start(1), 5, wp_hash(1), Stage::Refined).await;
     common::flush_all(&telemetry).await;
 
-    // We need the wp_hash — get it from wp-active
-    let active_path = format!("/api/grafana/wp-active?{}", time_range_params());
-    let active_response = server.get(&active_path).await;
-    let active_json: Value = active_response.json();
-    let wps = active_json["work_packages"].as_array().unwrap();
-
-    if let Some(wp) = wps.first() {
-        let hash = wp["wp_hash"].as_str().unwrap();
-        let detail_path = format!("/api/grafana/wp/{}", hash);
-        let response = server.get(&detail_path).await;
-        assert_eq!(response.status_code(), StatusCode::OK);
-
-        let json: Value = response.json();
-        // Summary should exist
-        assert!(json["summary"].is_object(), "should have summary");
-        assert!(
-            json["summary"]["wp_hash"].is_string(),
-            "summary should have wp_hash"
-        );
-        // Events array (from raw events within 1h)
-        assert!(json["events"].is_array(), "should have events array");
-    }
+    let hash = hex::encode(wp_hash(1));
+    let json = get_json(&server, &format!("/api/grafana/wp/{hash}")).await;
+    let summary = &json["summary"];
+    assert_eq!(summary["wp_hash"], hash);
+    assert_eq!(summary["stage"], 2);
+    assert_eq!(summary["received_by"], 1);
+    assert_eq!(summary["guaranteed_by"], 0);
+    assert!(summary["received_at"].is_string());
+    assert!(summary["authorized_at"].is_string());
+    assert!(summary["refined_at"].is_string());
+    assert!(summary["report_built_at"].is_null());
+    assert!(summary["failed_at"].is_null());
+    let event_types: Vec<i64> = json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["event_type"].as_i64().unwrap())
+        .collect();
+    assert_eq!(event_types, [94, 95, 101]);
 }
 
+/// Block totals count each lifecycle event once and credit the authored
+/// block to its author.
 #[tokio::test]
 async fn test_grafana_blocks_summary() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    let events = vec![
-        common::authoring_event(ts, 90),
-        common::authored_event(ts + 1000, 1),
-        common::best_block_event(ts + 2000, 90),
-        common::finalized_block_event(ts + 3000, 89),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let slot = slot_at(rotation_start(1)) + 2;
+    let slot_start = u64::from(slot) * SLOT_MICROS;
+    let millis = |count: u64| count * MICROS_PER_MILLI;
+    let authoring_id = send_events(
+        &mut node,
+        &[common::authoring_event(slot_start + millis(100), slot)],
+    )
+    .await[0];
+    send_events(
+        &mut node,
+        &[
+            common::authored_event_with_hash(
+                slot_start + millis(900),
+                authoring_id,
+                common::block_hash(slot),
+            ),
+            common::best_block_event_with_hash(
+                slot_start + millis(901),
+                slot,
+                common::block_hash(slot),
+            ),
+            common::finalized_block_event_with_hash(
+                slot_start + millis(950),
+                slot - 2,
+                common::block_hash(slot - 2),
+            ),
+        ],
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/blocks/summary?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let totals = &json["totals"];
-    assert!(
-        totals["authoring_started"].as_i64().unwrap() >= 1,
-        "should have authoring"
+    let json = get_json(&server, &path).await;
+    assert_eq!(
+        json["totals"],
+        json!({
+            "authoring_started": 1,
+            "authoring_failed": 0,
+            "authored": 1,
+            "importing": 0,
+            "verification_failed": 0,
+            "verified": 0,
+            "execution_failed": 0,
+            "executed": 0,
+            "best_block_changes": 1,
+            "finalized_block_changes": 1,
+        })
     );
-    assert!(
-        totals["authored"].as_i64().unwrap() >= 1,
-        "should have authored"
+    assert_eq!(
+        json["authoring_by_node"],
+        json!([{"node_id": common::node_id_hex(1), "blocks_authored": 1}])
     );
-    assert!(
-        totals["best_block_changes"].as_i64().unwrap() >= 1,
-        "should have BestBlockChanged"
-    );
-
-    // Chain state
-    assert!(json["chain"].is_object(), "should have chain state");
-
-    // Authoring by node
-    let by_node = json["authoring_by_node"]
-        .as_array()
-        .expect("should have authoring_by_node");
-    assert!(!by_node.is_empty(), "should have per-node authoring data");
 }
 
+/// Core metrics over a work package distributed 500 ms after reception and one
+/// that failed 100 ms after reception: half the processed work packages were
+/// refined; latency percentiles include the failed one at its failure, the
+/// average completion time only the distributed one.
 #[tokio::test]
 async fn test_grafana_core_metrics() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // WP lifecycle on core 3
-    let events = vec![
-        common::wp_received_event(ts, 9900, 3),
-        common::authorized_event(ts + 1000, 9900),
-        common::refined_event(ts + 2000, 9900),
-        common::work_report_built_event(ts + 3000, 9900),
-        common::guarantee_built_event(ts + 4000, 9900),
-        common::guarantees_distributed_event(ts + 5000, 9900),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    let rotation = rotation_start(1);
+    send_work_package(&mut node, rotation, 3, wp_hash(1), Stage::Distributed).await;
+    let failed_submitted_at = rotation + SLOT_MICROS;
+    let failed_submission_id = send_work_package(
+        &mut node,
+        failed_submitted_at,
+        3,
+        wp_hash(2),
+        Stage::Received,
+    )
+    .await;
+    send_events(
+        &mut node,
+        &[common::wp_failed_event(
+            stage_at(failed_submitted_at, Stage::Authorized),
+            failed_submission_id,
+        )],
+    )
+    .await;
     common::flush_all(&telemetry).await;
 
     let path = format!("/api/grafana/cores/3/metrics?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    assert_eq!(json["core"].as_i64().unwrap(), 3);
-    assert!(json["processing_efficiency_pct"].as_f64().is_some());
-    assert!(json["work_packages_processed"].as_i64().unwrap() >= 1);
+    let json = get_json(&server, &path).await;
+    assert_eq!(json["core"], 3);
+    assert_eq!(json["work_packages_processed"], 2);
+    assert_approx(&json["processing_efficiency_pct"], 50.0);
+    // percentile_cont interpolates between the 100 ms and 500 ms latencies.
+    assert_approx(&json["p50_latency_ms"], 300.0);
+    assert_approx(&json["p95_latency_ms"], 480.0);
+    assert_approx(&json["average_completion_time_ms"], 500.0);
+    assert_eq!(json["total_gas_used"], 700_000);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3591,43 +3648,26 @@ async fn test_grafana_cores_last_activity() {
     );
 }
 
+/// The batch lookup returns exactly the requested work packages it knows,
+/// newest first, and skips unknown hashes.
 #[tokio::test]
 async fn test_grafana_wp_batch() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-    send_events(
-        &mut stream,
-        &[
-            common::wp_received_event(ts, 10500, 0),
-            common::wp_received_event(ts + 1000, 10501, 1),
-            common::wp_received_event(ts + 2000, 10502, 2),
-        ],
-    )
-    .await;
+    let mut node = connect_test_node(port, 1, &telemetry).await;
+    receive_work_packages(&mut node, rotation_start(1), 0, &[1, 2, 3]).await;
     common::flush_all(&telemetry).await;
 
-    // Get WP hashes from wp-active
-    let active_path = format!("/api/grafana/wp-active?{}", time_range_params());
-    let active_response = server.get(&active_path).await;
-    let active_json: Value = active_response.json();
-    let wps = active_json["work_packages"].as_array().unwrap();
-
-    if wps.len() >= 2 {
-        let hashes: Vec<String> = wps
-            .iter()
-            .take(2)
-            .map(|wp| wp["wp_hash"].as_str().unwrap().to_string())
-            .collect();
-
-        let batch_response = server.post("/api/grafana/wp/batch").json(&hashes).await;
-        assert_eq!(batch_response.status_code(), StatusCode::OK);
-
-        let batch_json: Value = batch_response.json();
-        let results = batch_json.as_array().expect("should return array");
-        assert_eq!(results.len(), 2, "should return 2 WPs");
-    }
+    let requested = [wp_hash(1), wp_hash(3), wp_hash(9)].map(hex::encode);
+    let response = server.post("/api/grafana/wp/batch").json(&requested).await;
+    assert_eq!(response.status_code(), StatusCode::OK);
+    let returned: Vec<String> = response
+        .json::<Value>()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|wp| wp["wp_hash"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(returned, [hex::encode(wp_hash(3)), hex::encode(wp_hash(1))]);
 }
 
 #[tokio::test]
