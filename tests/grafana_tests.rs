@@ -3922,46 +3922,44 @@ async fn test_grafana_failure_rates_filters() {
     .await;
 }
 
+/// Within a bucket each node counts at its highest best block; a node at
+/// most two slots behind the network's highest counts as synced.
 #[tokio::test]
 async fn test_grafana_sync_timeline() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-    let mut stream2 = connect_test_node(port, 2, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Node 1: slot 100, Node 2: slot 98 (behind by 2)
-    send_events(&mut stream, &[common::best_block_event(ts, 100)]).await;
-    send_events(&mut stream2, &[common::best_block_event(ts + 500, 98)]).await;
+    let first_slot = slot_at(rotation_start(1));
+    let network_slot = first_slot + 3;
+    let mut nodes = Vec::new();
+    for (node_id, best_slots) in [
+        (1, vec![network_slot - 1, network_slot]),
+        (2, vec![network_slot - 2]),
+        (3, vec![first_slot]),
+    ] {
+        let mut node = connect_test_node(port, node_id, &telemetry).await;
+        let best_blocks: Vec<Event> = best_slots
+            .into_iter()
+            .map(|slot| {
+                let became_best_at = slot_start(slot) + millis(900 + 10 * u64::from(node_id));
+                common::best_block_event_with_hash(became_best_at, slot, common::block_hash(slot))
+            })
+            .collect();
+        send_events(&mut node, &best_blocks).await;
+        nodes.push(node);
+    }
     common::flush_all(&telemetry).await;
 
-    let path = format!(
-        "/api/grafana/sync-timeline?{}&interval=30m",
-        time_range_params()
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("should return array");
-    assert!(!arr.is_empty(), "should have timeline data");
-
-    let row = &arr[0];
-    assert!(
-        row["total_nodes"].as_i64().unwrap() >= 2,
-        "should have 2+ nodes"
-    );
-    assert!(
-        row["network_slot"].as_i64().unwrap() >= 100,
-        "network slot should be >= 100"
-    );
-    assert!(
-        row["synced_nodes"].as_i64().unwrap() >= 1,
-        "should have synced nodes"
-    );
-    assert!(
-        row["sync_percentage"].as_f64().is_some(),
-        "should have sync_percentage"
+    let path = format!("/api/grafana/sync-timeline?{}", time_range_params());
+    let bucket = single_bucket(&get_json(&server, &path).await);
+    assert_approx(&bucket["sync_percentage"], 200.0 / 3.0);
+    assert_eq!(
+        with_fields(bucket, json!({ "sync_percentage": null })),
+        json!({
+            "total_nodes": 3,
+            "synced_nodes": 2,
+            "behind_nodes": 1,
+            "sync_percentage": null,
+            "network_slot": network_slot,
+        })
     );
 }
 
@@ -4001,37 +3999,96 @@ async fn test_grafana_sync_timeline_filters() {
     .await;
 }
 
+fn peer_address(node_id: u8) -> PeerAddress {
+    let mut ipv6 = [0; 16];
+    ipv6[15] = node_id;
+    PeerAddress { ipv6, port: 30333 }
+}
+
+/// Node `from` opens a peer connection to node `to` at `at`, and both report
+/// it: `from` as outgoing, `to` as incoming.
+async fn send_peer_connection(nodes: &mut [TestNode], from: u8, to: u8, at: u64) {
+    let dialer = &mut nodes[usize::from(from) - 1];
+    let to_details = PeerDetails {
+        peer_id: [to; 32],
+        peer_address: peer_address(to),
+    };
+    let connecting_id = send_events(
+        dialer,
+        &[Event::ConnectingOut {
+            timestamp: at,
+            to: to_details,
+        }],
+    )
+    .await[0];
+    send_events(
+        dialer,
+        &[Event::ConnectedOut {
+            timestamp: at + millis(20),
+            connecting_id,
+        }],
+    )
+    .await;
+    let listener = &mut nodes[usize::from(to) - 1];
+    let connecting_id = send_events(
+        listener,
+        &[Event::ConnectingIn {
+            timestamp: at + millis(5),
+            from: peer_address(from),
+        }],
+    )
+    .await[0];
+    send_events(
+        listener,
+        &[Event::ConnectedIn {
+            timestamp: at + millis(15),
+            connecting_id,
+            peer_id: [from; 32],
+        }],
+    )
+    .await;
+}
+
+/// The timeline counts peer connections each side reported as established
+/// (two connections, four reports), the reported disconnections and the
+/// nodes reporting either. The health stats count telemetry sessions instead:
+/// node 3 stopped reporting but is still known.
 #[tokio::test]
 async fn test_grafana_connections_timeline() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Connected events (type 23, 26) are emitted by the TCP server on connect.
-    // We also inject a Disconnected event (type 27) via telemetry.
-    let events = vec![common::disconnected_event(ts + 1000, [3; 32])];
-    send_events(&mut stream, &events).await;
+    let mut nodes = Vec::new();
+    for node_id in 1..=3 {
+        nodes.push(connect_test_node(port, node_id, &telemetry).await);
+    }
+    let connected_at = rotation_start(1);
+    send_peer_connection(&mut nodes, 1, 2, connected_at).await;
+    send_peer_connection(&mut nodes, 3, 1, connected_at + millis(100)).await;
+    let disconnected_at = connected_at + 2 * SLOT_MICROS;
+    for (node, peer) in [(0, 2), (1, 1)] {
+        let disconnected = common::disconnected_event(disconnected_at, [peer; 32]);
+        send_events(&mut nodes[node], &[disconnected]).await;
+    }
+    common::flush_all(&telemetry).await;
+    drop(nodes.pop());
+    common::wait_for_connections(&telemetry, 2).await;
     common::flush_all(&telemetry).await;
 
-    let path = format!(
-        "/api/grafana/connections-timeline?{}&interval=30m",
-        time_range_params()
+    let path = format!("/api/grafana/connections-timeline?{}", time_range_params());
+    let json = get_json(&server, &path).await;
+    assert_eq!(
+        single_bucket(&json["timeline"]),
+        json!({
+            "connections": 4,
+            "disconnections": 2,
+            "active_nodes": 3,
+        })
     );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    assert!(
-        json["health_stats"]["total_nodes_seen"].as_i64().unwrap() >= 1,
-        "should see nodes"
-    );
-    assert!(
-        json["health_stats"]["currently_connected"]
-            .as_i64()
-            .unwrap()
-            >= 1,
-        "should have connected nodes"
+    assert_eq!(
+        json["health_stats"],
+        json!({
+            "total_nodes_seen": 3,
+            "currently_connected": 2,
+        })
     );
 }
 
