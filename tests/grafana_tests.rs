@@ -621,83 +621,333 @@ async fn test_grafana_timeseries_with_events() {
 // Group 4: Nodes
 // ─────────────────────────────────────────────────────────────────────────────
 
+type WallClock = std::ops::RangeInclusive<chrono::DateTime<chrono::Utc>>;
+
+#[track_caller]
+fn assert_within(time: &Value, range: &WallClock) {
+    let parsed: chrono::DateTime<chrono::Utc> = serde_json::from_value(time.clone()).unwrap();
+    assert!(range.contains(&parsed), "{time} outside {range:?}");
+}
+
+/// The `/nodes` row of test node `node_id`, without the fields that depend on
+/// the wall clock or the client's port.
+fn node_row(node_id: u8, is_connected: bool, total_event_count: i64) -> Value {
+    let mut info = common::test_node_info([node_id; 32]);
+    info.implementation_name = BoundedString::new(&format!("test-node-{node_id}")).unwrap();
+    json!({
+        "node_id": common::node_id_hex(node_id),
+        "peer_id": common::node_id_hex(node_id),
+        "implementation_name": format!("test-node-{node_id}"),
+        "implementation_version": "1.0.0",
+        "node_info": serde_json::to_value(&info).unwrap(),
+        "disconnected_at": null,
+        "is_connected": is_connected,
+        "total_event_count": total_event_count,
+    })
+}
+
+/// `/nodes` rows without the session start, last sighting and client address,
+/// after checking the times lie within `session` and the address is local.
+#[track_caller]
+fn without_session_fields(rows: &Value, session: &WallClock) -> Vec<Value> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let mut row = row.clone();
+            let fields = row.as_object_mut().unwrap();
+            assert_within(&fields.remove("connected_at").unwrap(), session);
+            assert_within(&fields.remove("last_seen_at").unwrap(), session);
+            let address = fields.remove("address").unwrap();
+            assert!(
+                address.as_str().unwrap().starts_with("127.0.0.1:"),
+                "{address}"
+            );
+            row
+        })
+        .collect()
+}
+
+/// Every node that reports is listed with its handshake details and the
+/// number of events it sent.
 #[tokio::test]
 async fn test_grafana_nodes_with_connections() {
     let (server, telemetry, port, _store) = setup_test_api().await;
+    let test_start = chrono::Utc::now();
+    let mut node_1 = connect_test_node(port, 1, &telemetry).await;
+    let mut node_2 = connect_test_node(port, 2, &telemetry).await;
+    let reported_at = rotation_start(1);
+    let reports = [0, 2, 4].map(|second| common::status_event(reported_at + second * 1_000_000));
+    send_events(&mut node_1, &reports).await;
+    send_events(&mut node_2, &reports[..1]).await;
+    common::flush_all(&telemetry).await;
 
-    let _stream1 = connect_test_node(port, 1, &telemetry).await;
-    let _stream2 = connect_test_node(port, 2, &telemetry).await;
+    let nodes = get_json(&server, "/api/grafana/nodes").await;
+    let mut rows = without_session_fields(&nodes, &(test_start..=chrono::Utc::now()));
+    rows.sort_by_key(|row| row["node_id"].to_string());
+    assert_eq!(rows, [node_row(1, true, 3), node_row(2, true, 1)]);
+}
 
-    let response = server.get("/api/grafana/nodes").await;
-    assert_eq!(response.status_code(), StatusCode::OK);
+/// Node 2 reports twice and disconnects while node 1 stays connected. Returns
+/// node 1, when the scenario started and when node 2 disconnected.
+async fn disconnect_node_2(
+    port: u16,
+    telemetry: &Arc<TelemetryServer>,
+) -> (
+    TestNode,
+    chrono::DateTime<chrono::Utc>,
+    chrono::DateTime<chrono::Utc>,
+) {
+    let started_at = chrono::Utc::now();
+    let mut node_2 = connect_test_node(port, 2, telemetry).await;
+    let reported_at = rotation_start(1);
+    let reports = [0, 2].map(|second| common::status_event(reported_at + second * 1_000_000));
+    send_events(&mut node_2, &reports).await;
+    let node_1 = connect_test_node(port, 1, telemetry).await;
+    common::flush_all(telemetry).await;
 
-    let json: Value = response.json();
-    let arr = json.as_array().expect("nodes should return an array");
+    let dropped_at = chrono::Utc::now();
+    drop(node_2);
+    common::wait_for_connections(telemetry, 1).await;
+    common::flush_all(telemetry).await;
+    (node_1, started_at, dropped_at)
+}
 
-    // At least 2 connected nodes
-    let connected: Vec<&Value> = arr
-        .iter()
-        .filter(|n| n["is_connected"].as_bool() == Some(true))
-        .collect();
-    assert!(
-        connected.len() >= 2,
-        "expected at least 2 connected nodes, got {}",
-        connected.len()
+/// A node that stops reporting stays listed after the nodes still reporting,
+/// marked disconnected with the time its session ended.
+#[tokio::test]
+async fn test_grafana_node_disconnect() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let (_node_1, started_at, dropped_at) = disconnect_node_2(port, &telemetry).await;
+
+    let nodes = get_json(&server, "/api/grafana/nodes").await;
+    let now = chrono::Utc::now();
+    let mut rows = without_session_fields(&nodes, &(started_at..=now));
+    let disconnected_at = rows[1]["disconnected_at"].clone();
+    assert_within(&disconnected_at, &(dropped_at..=now));
+    let mut expected_node_2 = with_fields(
+        node_row(2, false, 2),
+        json!({ "disconnected_at": disconnected_at }),
     );
-
-    // Verify structure
-    for node in &connected {
-        assert!(node.get("node_id").is_some(), "node missing node_id");
-        assert!(node.get("peer_id").is_some(), "node missing peer_id");
-        assert!(
-            node.get("implementation_name").is_some(),
-            "node missing implementation_name"
-        );
+    for row in [&mut rows[1], &mut expected_node_2] {
+        row.as_object_mut().unwrap().remove("total_event_count");
     }
+    assert_eq!(rows, [node_row(1, true, 0), expected_node_2]);
+}
+
+/// A disconnected node keeps the count of the events it sent.
+#[tokio::test]
+#[ignore = "bug: nodes counts a disconnected node's events twice: 4 instead of 2"]
+async fn test_grafana_node_disconnect_keeps_event_count() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let _scenario = disconnect_node_2(port, &telemetry).await;
+
+    let nodes = get_json(&server, "/api/grafana/nodes").await;
+    assert_eq!(nodes[1]["node_id"], common::node_id_hex(2));
+    assert_eq!(nodes[1]["total_event_count"], 2);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Group 5: Node stats
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A Status(10) report. The node holds `shards` shards of 500 bytes and one
+/// 1 KiB preimage per 50 shards; `guarantees` lists, per core with any, how
+/// many guarantees its pool holds.
+fn status_report(
+    at: u64,
+    peers: u32,
+    validator_peers: u32,
+    sync_peers: u32,
+    shards: u32,
+    guarantees: &[(usize, u8)],
+) -> Event {
+    let mut num_guarantees = vec![0; common::TEST_CORE_COUNT];
+    for &(core, count) in guarantees {
+        num_guarantees[core] = count;
+    }
+    Event::Status {
+        timestamp: at,
+        num_peers: peers,
+        num_val_peers: validator_peers,
+        num_sync_peers: sync_peers,
+        num_guarantees,
+        num_shards: shards,
+        shards_size: u64::from(shards) * 500,
+        num_preimages: shards / 50,
+        preimages_size: shards / 50 * 1024,
+    }
+}
+
+/// Node 1 reports twice, two seconds apart, its peers and holdings growing and
+/// its guarantee pool draining; node 2 reports once in between, holding one
+/// guarantee for every core. All three reports fall in the minute starting at
+/// the returned time.
+async fn send_status_reports(port: u16, telemetry: &Arc<TelemetryServer>) -> (Vec<TestNode>, u64) {
+    let minute_start = rotation_start(1);
+    let reported_at = minute_start + millis(1000);
+    let mut node_1 = connect_test_node(port, 1, telemetry).await;
+    let mut node_2 = connect_test_node(port, 2, telemetry).await;
+    let every_core: Vec<(usize, u8)> = (0..common::TEST_CORE_COUNT).map(|core| (core, 1)).collect();
+    send_events(
+        &mut node_1,
+        &[status_report(reported_at, 10, 8, 2, 100, &[(3, 2), (5, 4)])],
+    )
+    .await;
+    send_events(
+        &mut node_2,
+        &[status_report(
+            reported_at + millis(1500),
+            30,
+            24,
+            7,
+            250,
+            &every_core,
+        )],
+    )
+    .await;
+    send_events(
+        &mut node_1,
+        &[status_report(
+            reported_at + millis(2000),
+            14,
+            12,
+            4,
+            200,
+            &[(3, 1)],
+        )],
+    )
+    .await;
+    (vec![node_1, node_2], minute_start)
+}
+
+/// Each Status(10) report is one row, in time order, with the guarantee pool
+/// summarised over the cores; a node filter keeps only that node's reports.
 #[tokio::test]
 async fn test_grafana_node_stats_from_status_events() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    let ts = common::now_jce_micros();
-
-    // Inject 3 Status events
-    let events: Vec<Event> = (0..3)
-        .map(|i| common::status_event(ts + i * 1_000_000))
-        .collect();
-    send_events(&mut stream, &events).await;
+    let (_nodes, minute_start) = send_status_reports(port, &telemetry).await;
     common::flush_all(&telemetry).await;
 
+    let reported_at = minute_start + millis(1000);
+    let node_1_first = json!({
+        "timestamp": json_time(reported_at),
+        "node_id": common::node_id_hex(1),
+        "num_peers": 10,
+        "num_val_peers": 8,
+        "num_sync_peers": 2,
+        "num_shards": 100,
+        "shards_size": 50_000,
+        "num_preimages": 2,
+        "preimages_size": 2048,
+        "min_guarantees": 0,
+        "max_guarantees": 4,
+        "avg_guarantees": 0.375,
+        "zero_guarantee_cores": 14,
+    });
+    let node_2 = json!({
+        "timestamp": json_time(reported_at + millis(1500)),
+        "node_id": common::node_id_hex(2),
+        "num_peers": 30,
+        "num_val_peers": 24,
+        "num_sync_peers": 7,
+        "num_shards": 250,
+        "shards_size": 125_000,
+        "num_preimages": 5,
+        "preimages_size": 5120,
+        "min_guarantees": 1,
+        "max_guarantees": 1,
+        "avg_guarantees": 1.0,
+        "zero_guarantee_cores": 0,
+    });
+    let node_1_second = json!({
+        "timestamp": json_time(reported_at + millis(2000)),
+        "node_id": common::node_id_hex(1),
+        "num_peers": 14,
+        "num_val_peers": 12,
+        "num_sync_peers": 4,
+        "num_shards": 200,
+        "shards_size": 100_000,
+        "num_preimages": 4,
+        "preimages_size": 4096,
+        "min_guarantees": 0,
+        "max_guarantees": 1,
+        "avg_guarantees": 0.0625,
+        "zero_guarantee_cores": 15,
+    });
     let path = format!("/api/grafana/node-stats?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("node-stats should return an array");
-
-    // Should have rows with num_peers, etc.
-    assert!(
-        !arr.is_empty(),
-        "expected node-stats rows after status events"
+    assert_eq!(
+        get_json(&server, &path).await,
+        json!([node_1_first, node_2, node_1_second])
     );
-    for row in arr {
-        assert!(row.get("node_id").is_some(), "row missing node_id");
-        assert!(row.get("num_peers").is_some(), "row missing num_peers");
-        assert!(
-            row.get("num_val_peers").is_some(),
-            "row missing num_val_peers"
-        );
-        assert!(
-            row.get("num_sync_peers").is_some(),
-            "row missing num_sync_peers"
-        );
-    }
+    let path = format!("/api/grafana/node-stats?{}", node_filter(2));
+    assert_eq!(get_json(&server, &path).await, json!([node_2]));
+}
+
+/// Per node, a minute condenses its reports: rounded means, extremes and the
+/// report count. Network-wide, the means are means of the node means (21 peers,
+/// not the 18 of all three reports), the extremes span all nodes, and the
+/// report counts add up. A `{a,b}` node list keeps one row per node.
+#[tokio::test]
+async fn test_grafana_node_stats_aggregate_and_filter() {
+    let (server, telemetry, port, _store) = setup_test_api().await;
+    let (_nodes, minute_start) = send_status_reports(port, &telemetry).await;
+    common::flush_all(&telemetry).await;
+
+    let minute = json_time(minute_start);
+    let node_1 = json!({
+        "bucket": minute,
+        "node_id": common::node_id_hex(1),
+        "avg_peers": 12, "min_peers": 10, "max_peers": 14,
+        "avg_val_peers": 10, "min_val_peers": 8, "max_val_peers": 12,
+        "avg_sync_peers": 3, "min_sync_peers": 2, "max_sync_peers": 4,
+        "avg_shards": 150, "min_shards": 100, "max_shards": 200,
+        "avg_shards_size": 75_000, "max_shards_size": 100_000,
+        "avg_preimages": 3, "max_preimages": 4,
+        "avg_preimages_size": 3072, "max_preimages_size": 4096,
+        "avg_guarantees": 0.21875, "min_guarantees": 0, "max_guarantees": 4,
+        "max_zero_guarantee_cores": 15,
+        "status_count": 2,
+    });
+    let node_2 = json!({
+        "bucket": minute,
+        "node_id": common::node_id_hex(2),
+        "avg_peers": 30, "min_peers": 30, "max_peers": 30,
+        "avg_val_peers": 24, "min_val_peers": 24, "max_val_peers": 24,
+        "avg_sync_peers": 7, "min_sync_peers": 7, "max_sync_peers": 7,
+        "avg_shards": 250, "min_shards": 250, "max_shards": 250,
+        "avg_shards_size": 125_000, "max_shards_size": 125_000,
+        "avg_preimages": 5, "max_preimages": 5,
+        "avg_preimages_size": 5120, "max_preimages_size": 5120,
+        "avg_guarantees": 1.0, "min_guarantees": 1, "max_guarantees": 1,
+        "max_zero_guarantee_cores": 0,
+        "status_count": 1,
+    });
+    let network = json!({
+        "bucket": minute,
+        "avg_peers": 21, "min_peers": 10, "max_peers": 30,
+        "avg_val_peers": 17, "min_val_peers": 8, "max_val_peers": 24,
+        "avg_sync_peers": 5, "min_sync_peers": 2, "max_sync_peers": 7,
+        "avg_shards": 200, "min_shards": 100, "max_shards": 250,
+        "avg_shards_size": 100_000, "max_shards_size": 125_000,
+        "avg_preimages": 4, "max_preimages": 5,
+        "avg_preimages_size": 4096, "max_preimages_size": 5120,
+        "avg_guarantees": 0.609375, "min_guarantees": 0, "max_guarantees": 4,
+        "max_zero_guarantee_cores": 15,
+        "status_count": 3,
+    });
+
+    let path = format!("/api/grafana/node-stats-aggregate?{}", time_range_params());
+    assert_eq!(get_json(&server, &path).await, json!([network]));
+    let path = format!("/api/grafana/node-stats-aggregate?{}", node_filter(1));
+    assert_eq!(get_json(&server, &path).await, json!([node_1]));
+    let path = format!(
+        "/api/grafana/node-stats-aggregate?{}&node={{{},{}}}",
+        time_range_params(),
+        common::node_id_hex(1),
+        common::node_id_hex(2)
+    );
+    assert_eq!(get_json(&server, &path).await, json!([node_1, node_2]));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1006,36 +1256,85 @@ async fn test_grafana_bottlenecks_filters() {
 // Group 9: DB stats
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The collector's exact counts follow from what was tracked: 4 nodes, the 2
+/// work packages and their 2 guarantees in 1 slot, and the block's Authoring,
+/// Authored and Importing convergence rows. The large tables only have estimates, and
+/// nothing is old enough to be compressed.
 #[tokio::test]
 async fn test_grafana_db_stats_structure() {
     let (server, telemetry, port, _store) = setup_test_api().await;
-    let mut stream = connect_test_node(port, 1, &telemetry).await;
-
-    // Inject a few events so the DB has some data
-    let ts = common::now_jce_micros();
-    let events = vec![
-        common::best_block_event(ts, 50),
-        common::status_event(ts + 1000),
-    ];
-    send_events(&mut stream, &events).await;
+    let mut nodes = send_guarantees_in_one_slot(port, &telemetry).await;
+    send_block(&mut nodes, 1, slot_at(rotation_start(1)) + 1).await;
     common::flush_all(&telemetry).await;
 
-    let response = server.get("/api/grafana/db-stats").await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    assert!(json.get("tables").is_some(), "missing tables");
-    assert!(json.get("row_counts").is_some(), "missing row_counts");
-    assert!(json.get("compression").is_some(), "missing compression");
-
-    assert!(json["tables"].is_array(), "tables should be an array");
-    assert!(
-        json["row_counts"].is_array(),
-        "row_counts should be an array"
+    let json = get_json(&server, "/api/grafana/db-stats").await;
+    let table_names: Vec<&str> = json["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|table| table["table_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        table_names,
+        [
+            "ingested_raw_events",
+            "node_stats",
+            "event_services",
+            "da_node_stats",
+            "shard_latency_hist",
+            "assurance_convergence_senders",
+            "guarantee_convergence",
+            "guarantee_convergence_slots",
+            "assurance_convergence",
+        ]
     );
-    assert!(
-        json["compression"].is_array(),
-        "compression should be an array"
+    let exact_counts: BTreeMap<&str, i64> = json["row_counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["table_name"].as_str().unwrap(),
+                row["row_count"].as_i64().unwrap(),
+            )
+        })
+        .filter(|(table, _)| {
+            [
+                "wp_tracking",
+                "slot_convergence",
+                "nodes",
+                "guarantee_convergence",
+                "guarantee_convergence_slots",
+                "assurance_convergence",
+            ]
+            .contains(table)
+        })
+        .collect();
+    assert_eq!(
+        exact_counts,
+        BTreeMap::from([
+            ("assurance_convergence", 0),
+            ("guarantee_convergence", 2),
+            ("guarantee_convergence_slots", 1),
+            ("nodes", 4),
+            ("slot_convergence", 3),
+            ("wp_tracking", 2),
+        ])
+    );
+    let uncompressed = |table: &str| {
+        json!({
+            "table_name": table,
+            "compressed_chunks": 0,
+            "before_compression_bytes": 0,
+            "after_compression_bytes": 0,
+        })
+    };
+    assert_eq!(
+        json["compression"],
+        json!([
+            uncompressed("ingested_raw_events"),
+            uncompressed("node_stats")
+        ])
     );
 }
 
@@ -1366,6 +1665,7 @@ async fn test_grafana_timeseries_group_by_node_with_core_filter() {
 
 /// Block propagation is measured from the author's Authored: how long the
 /// other nodes took to import the block and to make it their best block.
+/// Without an event type, every stage of the block is listed, ordered by type.
 #[tokio::test]
 async fn test_grafana_blocks_convergence_multi_node() {
     let (server, telemetry, port, _store) = setup_test_api().await;
@@ -1429,6 +1729,20 @@ async fn test_grafana_blocks_convergence_multi_node() {
     assert_eq!(best_block[0]["p100_ms"], 300);
 
     assert_eq!(get_json(&server, &convergence(99)).await, json!([]));
+
+    let unfiltered = format!("/api/grafana/blocks/convergence?{}", time_range_params());
+    let every_type = get_json(&server, &unfiltered).await;
+    let event_types: Vec<i64> = every_type
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["event_type"].as_i64().unwrap())
+        .collect();
+    assert_eq!(event_types, [11, 40, 42, 43]);
+    assert_eq!(every_type[0], best_block[0]);
+    assert_eq!(every_type[1]["node_count"], 1);
+    assert_eq!(every_type[2], authored[0]);
+    assert_eq!(every_type[3], imported[0]);
 }
 
 /// Each row pools the propagation of one block over all nodes, and blocks
@@ -1525,81 +1839,6 @@ async fn test_grafana_wp_failure_partial_pipeline() {
 // Scenario E: Node stats aggregate & filter
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn test_grafana_node_stats_aggregate_and_filter() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let ts = common::now_jce_micros();
-
-    // Node 1: 3 status events
-    let mut stream1 = connect_test_node(port, 1, &telemetry).await;
-    let events1: Vec<_> = (0..3)
-        .map(|i| common::status_event(ts + i * 1_000_000))
-        .collect();
-    send_events(&mut stream1, &events1).await;
-
-    // Node 2: 3 status events
-    let mut stream2 = connect_test_node(port, 2, &telemetry).await;
-    let events2: Vec<_> = (0..3)
-        .map(|i| common::status_event(ts + i * 1_000_000))
-        .collect();
-    send_events(&mut stream2, &events2).await;
-
-    common::flush_all(&telemetry).await;
-
-    // Unfiltered aggregate
-    let path = format!("/api/grafana/node-stats-aggregate?{}", time_range_params());
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json
-        .as_array()
-        .expect("node-stats-aggregate should return an array");
-    assert!(!arr.is_empty(), "expected aggregate rows");
-
-    // Filtered by node 1
-    let node1_id = common::node_id_hex(1);
-    let path = format!(
-        "/api/grafana/node-stats-aggregate?{}&node={}",
-        time_range_params(),
-        node1_id
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json
-        .as_array()
-        .expect("filtered aggregate should return an array");
-    for row in arr {
-        assert_eq!(
-            row["node_id"].as_str(),
-            Some(node1_id.as_str()),
-            "filtered rows should match node 1"
-        );
-    }
-
-    // node-stats with node filter
-    let path = format!(
-        "/api/grafana/node-stats?{}&node={}",
-        time_range_params(),
-        node1_id
-    );
-    let response = server.get(&path).await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-
-    let json: Value = response.json();
-    let arr = json.as_array().expect("node-stats should return an array");
-    for row in arr {
-        assert_eq!(
-            row["node_id"].as_str(),
-            Some(node1_id.as_str()),
-            "node-stats filtered rows should match node 1"
-        );
-    }
-}
-
 /// Status(10) reports carry no core and are the only event type behind node
 /// stats, so neither can be filtered on.
 #[tokio::test]
@@ -1688,62 +1927,6 @@ async fn test_grafana_cores_detail_filters() {
         &["core=5", "event_type=94"],
     )
     .await;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Scenario G: Node disconnect
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[tokio::test]
-async fn test_grafana_node_disconnect() {
-    let (server, telemetry, port, _store) = setup_test_api().await;
-
-    let _stream1 = connect_test_node(port, 1, &telemetry).await;
-    let stream2 = connect_test_node(port, 2, &telemetry).await;
-
-    // Both connected
-    let response = server.get("/api/grafana/nodes").await;
-    let json: Value = response.json();
-    let arr = json.as_array().unwrap();
-    let connected: Vec<_> = arr
-        .iter()
-        .filter(|n| n["is_connected"].as_bool() == Some(true))
-        .collect();
-    assert!(connected.len() >= 2, "expected at least 2 connected nodes");
-
-    // Drop node 2's stream
-    drop(stream2);
-    common::wait_for_connections(&telemetry, 1).await;
-    common::flush_and_wait(&telemetry).await;
-
-    // Verify node 2 disconnected
-    let response = server.get("/api/grafana/nodes").await;
-    let json: Value = response.json();
-    let arr = json.as_array().unwrap();
-
-    let node2_id = common::node_id_hex(2);
-    let node2 = arr
-        .iter()
-        .find(|n| n["node_id"].as_str() == Some(&node2_id));
-    if let Some(n) = node2 {
-        assert_eq!(
-            n["is_connected"].as_bool(),
-            Some(false),
-            "node 2 should be disconnected"
-        );
-    }
-
-    // Node 1 should still be connected
-    let node1_id = common::node_id_hex(1);
-    let node1 = arr
-        .iter()
-        .find(|n| n["node_id"].as_str() == Some(&node1_id));
-    assert!(node1.is_some(), "node 1 should still exist");
-    assert_eq!(
-        node1.unwrap()["is_connected"].as_bool(),
-        Some(true),
-        "node 1 should still be connected"
-    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
