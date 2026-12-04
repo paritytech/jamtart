@@ -2,17 +2,38 @@ mod common;
 
 use axum::http::StatusCode;
 use axum_test::TestServer;
+use common::{MICROS_PER_MILLI, SLOT_MICROS};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tart_backend::api::{create_api_router, ApiState};
 use tart_backend::events::Event;
 use tart_backend::feature_flags::FeatureFlags;
+use tart_backend::health::{checks, HealthMonitor};
 use tart_backend::metrics_tracker::{self, MetricsTracker};
 use tart_backend::{EventStore, TelemetryServer};
 
-const SLOT_MICROS: u64 = 6_000_000;
-const MICROS_PER_MILLI: u64 = 1_000;
+/// Runs each component check the server registers at startup once, so the
+/// detailed health report reflects this test's database and pipeline.
+async fn checked_health_monitor(
+    store: &Arc<EventStore>,
+    telemetry_server: &TelemetryServer,
+) -> Arc<HealthMonitor> {
+    let health_monitor = HealthMonitor::new();
+    for check in [
+        checks::database_check(Arc::clone(store)),
+        checks::batch_writer_check(Arc::new(telemetry_server.get_batch_writer())),
+        checks::broadcaster_check(telemetry_server.get_broadcaster()),
+        checks::memory_check(),
+        checks::system_resources_check(),
+    ] {
+        health_monitor
+            .update_component_health(check.name.clone(), (check.check_fn)().await)
+            .await;
+    }
+    Arc::new(health_monitor)
+}
 
 async fn setup_test_api() -> (TestServer, Arc<TelemetryServer>, u16, Arc<MetricsTracker>) {
     let database_url = common::test_database_url();
@@ -59,7 +80,7 @@ async fn setup_test_api() -> (TestServer, Arc<TelemetryServer>, u16, Arc<Metrics
     let broadcaster = telemetry_server.get_broadcaster();
 
     // Create health monitor
-    let health_monitor = Arc::new(tart_backend::health::HealthMonitor::new());
+    let health_monitor = checked_health_monitor(&store, &telemetry_server).await;
 
     // Create API state and router
     let api_state = ApiState {
@@ -257,7 +278,10 @@ async fn test_realtime_metrics() {
         &best_blocks(100, slot_100_at + 400 * MICROS_PER_MILLI, 3),
     )
     .await;
-    metrics_tracker.wait_for_events(7).await;
+    common::within_10s(metrics_tracker.wait_for_events(7), || {
+        "metrics tracker did not record 7 events".to_string()
+    })
+    .await;
     wait_for_current_second_to_end().await;
 
     let json = get_json(&server, "/api/metrics/realtime?seconds=60").await;
@@ -293,8 +317,11 @@ async fn test_live_counters() {
     )
     .await;
     drop(leaving);
-    telemetry_server.wait_for_connections(1).await;
-    metrics_tracker.wait_for_events(6).await;
+    common::wait_for_connections(&telemetry_server, 1).await;
+    common::within_10s(metrics_tracker.wait_for_events(6), || {
+        "metrics tracker did not record 6 events".to_string()
+    })
+    .await;
     wait_for_current_second_to_end().await;
 
     let json = get_json(&server, "/api/metrics/live").await;
@@ -317,7 +344,7 @@ async fn test_network_info() {
     let _second = common::connect_test_node(telemetry_port, 2, &telemetry_server).await;
     let gone = common::connect_test_node(telemetry_port, 3, &telemetry_server).await;
     drop(gone);
-    telemetry_server.wait_for_connections(2).await;
+    common::wait_for_connections(&telemetry_server, 2).await;
     common::flush_and_wait(&telemetry_server).await;
 
     let json = get_json(&server, "/api/network").await;
@@ -335,16 +362,49 @@ async fn test_network_info() {
     );
 }
 
+/// With a reachable database and an idle pipeline every component the server
+/// checks is healthy, so the service as a whole reports healthy.
 #[tokio::test]
 async fn test_detailed_health() {
     let (server, _, _, _) = setup_test_api().await;
-    let response = server.get("/api/health/detailed").await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-    let json: Value = response.json();
-    assert!(json.is_object());
-    assert!(json.get("status").is_some());
-    assert!(json.get("components").is_some());
-    assert!(json.get("uptime_seconds").is_some());
+
+    let json = get_json(&server, "/api/health/detailed").await;
+    assert_eq!(json["status"], "Healthy");
+    let mut component_statuses: Vec<(&str, &str)> = json["components"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, component)| (name.as_str(), component["status"].as_str().unwrap()))
+        .collect();
+    component_statuses.sort();
+    assert_eq!(
+        component_statuses,
+        [
+            ("batch_writer", "Healthy"),
+            ("database", "Healthy"),
+            ("event_broadcaster", "Healthy"),
+            ("memory", "Healthy"),
+            ("system_resources", "Healthy"),
+        ]
+    );
+    assert_eq!(
+        json["summary"],
+        json!({
+            "total_components": 5,
+            "healthy_components": 5,
+            "degraded_components": 0,
+            "unhealthy_components": 0,
+        })
+    );
+    let batch_writer = &json["components"]["batch_writer"]["metrics"];
+    assert_eq!(batch_writer["pending_count"], 0);
+    assert_eq!(batch_writer["is_full"], false);
+    assert_eq!(
+        json["components"]["event_broadcaster"]["metrics"]["dropped_events"],
+        0
+    );
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    assert!(json["uptime_seconds"].is_u64(), "{json}");
 }
 
 /// A topology link is a peer that announced blocks to a node more than once;
@@ -433,6 +493,132 @@ async fn test_slot_events() {
     let empty = get_json(&server, "/api/slots/501").await;
     assert_eq!(empty["slot"], 501);
     assert_eq!(empty["total_events"], 0);
+}
+
+/// The block outline every node reports for the block of `slot`.
+fn block_outline(slot: u32) -> tart_backend::types::BlockSummary {
+    tart_backend::types::BlockSummary {
+        hash: common::block_hash(slot),
+        ..common::test_block_summary()
+    }
+}
+
+/// A slot's summary covers what every node saw of that slot's block: the
+/// author's attempt, the announcements and transfers between the other nodes,
+/// and nothing of the next slot. With `include_events` it lists each node's
+/// events in time order, including the Authored event that belongs to the
+/// slot through its Authoring id.
+#[tokio::test]
+async fn test_slot_summary_and_events_by_node() {
+    let (server, telemetry_server, telemetry_port, _) = setup_test_api().await;
+    let mut author = common::connect_test_node(telemetry_port, 1, &telemetry_server).await;
+    let mut relay = common::connect_test_node(telemetry_port, 2, &telemetry_server).await;
+    let mut requester = common::connect_test_node(telemetry_port, 3, &telemetry_server).await;
+
+    let slot_600_at = common::now_jce_micros() - 2 * SLOT_MICROS;
+    let at = |millis: u64| slot_600_at + millis * MICROS_PER_MILLI;
+    let hash = common::block_hash(600);
+
+    let authoring_id =
+        common::send_events(&mut author, &[common::authoring_event(at(0), 600)]).await[0];
+    common::send_events(
+        &mut author,
+        &[
+            common::authored_event_with_hash(at(300), authoring_id, hash),
+            common::best_block_event_with_hash(at(320), 600, hash),
+        ],
+    )
+    .await;
+    common::send_events(
+        &mut relay,
+        &[
+            common::block_announced_event_from(at(400), [1; 32], 600, hash),
+            common::importing_event(at(410), 600, hash),
+            common::best_block_event_with_hash(at(450), 600, hash),
+            common::best_block_event_with_hash(at(6_000), 601, common::block_hash(601)),
+            common::finalized_block_event_with_hash(at(6_050), 600, hash),
+        ],
+    )
+    .await;
+    let request_id = common::send_events(
+        &mut requester,
+        &[
+            common::block_announced_event_from(at(460), [2; 32], 600, hash),
+            Event::SendingBlockRequest {
+                timestamp: at(470),
+                recipient: [2; 32],
+                hash,
+                direction: tart_backend::types::BlockRequestDirection::Descending,
+                max_blocks: 1,
+            },
+        ],
+    )
+    .await[1];
+    common::send_events(
+        &mut requester,
+        &[
+            Event::BlockTransferred {
+                timestamp: at(520),
+                request_id,
+                slot: 600,
+                outline: block_outline(600),
+                last: true,
+            },
+            common::importing_event(at(530), 600, hash),
+            common::best_block_event_with_hash(at(580), 600, hash),
+        ],
+    )
+    .await;
+    common::flush_all(&telemetry_server).await;
+
+    let summary = get_json(&server, "/api/slots/600").await;
+    assert_eq!(summary["slot"], 600);
+    assert_eq!(summary["authoring_attempts"], 1);
+    assert_eq!(summary["authoring_failures"], 0);
+    assert_eq!(summary["blocks_announced"], 2);
+    assert_eq!(summary["blocks_transferred"], 1);
+    assert_eq!(summary["nodes_involved"], 3);
+    assert_eq!(summary.get("events_by_node"), None);
+
+    let detailed = get_json(&server, "/api/slots/600?include_events=true").await;
+    let events_by_node: Vec<(String, Vec<(u64, u64)>)> = detailed["events_by_node"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            let ids_and_types = node["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| {
+                    (
+                        event["event_id"].as_u64().unwrap(),
+                        event["event_type"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            (node["node_id"].as_str().unwrap().to_string(), ids_and_types)
+        })
+        .collect();
+    assert_eq!(
+        events_by_node,
+        [
+            (common::node_id_hex(1), vec![(0, 40), (1, 42), (2, 11)]),
+            (
+                common::node_id_hex(2),
+                vec![(0, 62), (1, 43), (2, 11), (4, 12)]
+            ),
+            (
+                common::node_id_hex(3),
+                vec![(0, 62), (2, 68), (3, 43), (4, 11)]
+            ),
+        ]
+    );
+
+    let next_slot = get_json(&server, "/api/slots/601").await;
+    assert_eq!(next_slot["total_events"], 1);
+    assert_eq!(next_slot["nodes_involved"], 1);
+    assert_eq!(next_slot["blocks_announced"], 0);
 }
 
 // --- Node-specific endpoints (require connected node) ---
@@ -645,6 +831,212 @@ async fn test_node_timeline() {
     assert_eq!(event_ids(&work_packages), [3, 2]);
 }
 
+fn rfc3339(jce_micros: u64) -> String {
+    let unix_micros = tart_backend::types::JCE_EPOCH_UNIX_MICROS + jce_micros as i64;
+    chrono::DateTime::from_timestamp_micros(unix_micros)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+/// A time range keeps the events whose node timestamp lies within it, both
+/// ends included, and narrows the category counts the same way; a limit keeps
+/// the newest events and is at least 1.
+#[tokio::test]
+async fn test_node_timeline_time_range_and_limit() {
+    let (server, telemetry_server, telemetry_port, _) = setup_test_api().await;
+    let mut node = common::connect_test_node(telemetry_port, 14, &telemetry_server).await;
+
+    let slot_900_at = common::now_jce_micros() - 3 * SLOT_MICROS;
+    let at = |millis: u64| slot_900_at + millis * MICROS_PER_MILLI;
+    let submission_id = common::send_events(
+        &mut node,
+        &[
+            status_with_peers(at(0), 12, 9, 3),
+            common::wp_submission_event(at(1_000), [0x50; 32]),
+        ],
+    )
+    .await[1];
+    common::send_events(
+        &mut node,
+        &[
+            common::wp_received_event(at(1_020), submission_id, 2),
+            common::best_block_event_with_hash(at(6_000), 901, common::block_hash(901)),
+            common::best_block_event_with_hash(at(12_000), 902, common::block_hash(902)),
+        ],
+    )
+    .await;
+    common::flush_all(&telemetry_server).await;
+
+    let timeline_path = format!("/api/nodes/{}/timeline", common::node_id_hex(14));
+    let in_range = get_json(
+        &server,
+        &format!(
+            "{timeline_path}?start_time={}&end_time={}",
+            rfc3339(at(1_000)),
+            rfc3339(at(6_000))
+        ),
+    )
+    .await;
+    assert_eq!(event_ids(&in_range), [3, 2, 1]);
+    assert_eq!(
+        in_range["category_counts"],
+        json!([
+            {"category": "workPackage", "count": 2},
+            {"category": "status", "count": 1},
+        ])
+    );
+
+    let newest_two = get_json(&server, &format!("{timeline_path}?limit=2")).await;
+    assert_eq!(event_ids(&newest_two), [4, 3]);
+    assert_eq!(newest_two["event_count"], 2);
+    assert_eq!(
+        newest_two["category_counts"],
+        json!([
+            {"category": "status", "count": 3},
+            {"category": "workPackage", "count": 2},
+        ])
+    );
+
+    let at_least_one = get_json(&server, &format!("{timeline_path}?limit=0")).await;
+    assert_eq!(event_ids(&at_least_one), [4]);
+}
+
+/// The realtime window defaults to 60 seconds and is kept between 10 and 300
+/// seconds; rates are per second of the window actually used.
+#[tokio::test]
+async fn test_realtime_metrics_window_bounds() {
+    let (server, telemetry_server, telemetry_port, metrics_tracker) = setup_test_api().await;
+    let mut node = common::connect_test_node(telemetry_port, 1, &telemetry_server).await;
+
+    let slot_100_at = common::now_jce_micros() - 3 * SLOT_MICROS;
+    common::send_events(&mut node, &best_blocks(100, slot_100_at, 3)).await;
+    common::within_10s(metrics_tracker.wait_for_events(3), || {
+        "metrics tracker did not record 3 events".to_string()
+    })
+    .await;
+    wait_for_current_second_to_end().await;
+
+    for (query, window_seconds) in [("", 60), ("?seconds=5", 10), ("?seconds=1000", 300)] {
+        let json = get_json(&server, &format!("/api/metrics/realtime{query}")).await;
+        assert_eq!(json["window_seconds"], window_seconds, "{query}");
+        assert_eq!(
+            json["data"].as_array().unwrap().len(),
+            window_seconds,
+            "{query}"
+        );
+        assert_eq!(json["totals"]["events"], 3, "{query}");
+        assert_eq!(
+            json["rates"]["blocks_per_second"],
+            3.0 / window_seconds as f64,
+            "{query}"
+        );
+    }
+}
+
+/// An unknown node is reported as not found, as `/api/nodes/:id` does.
+#[tokio::test]
+#[ignore = "bug: /api/nodes/:id/status answers 200 {\"error\": \"Node not found\"} for an unknown node"]
+async fn test_node_status_not_found() {
+    let (server, _, _, _) = setup_test_api().await;
+
+    let response = server
+        .get(&format!("/api/nodes/{}/status", common::node_id_hex(99)))
+        .await;
+    assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
+}
+
+/// Every route of `grafana::router()` and its nested `onchain_router()`, as
+/// OpenAPI (method, path) pairs.
+const GRAFANA_ROUTES: &[(&str, &str)] = &[
+    ("get", "/api/grafana/timeseries"),
+    ("get", "/api/grafana/stats"),
+    ("get", "/api/grafana/cores"),
+    ("get", "/api/grafana/cores/{core_id}"),
+    ("get", "/api/grafana/blocks/convergence"),
+    ("get", "/api/grafana/blocks/contents"),
+    ("get", "/api/grafana/services"),
+    ("get", "/api/grafana/services/timeseries"),
+    ("get", "/api/grafana/nodes"),
+    ("get", "/api/grafana/node-stats"),
+    ("get", "/api/grafana/node-stats-aggregate"),
+    ("get", "/api/grafana/db-stats"),
+    ("get", "/api/grafana/bottlenecks"),
+    ("get", "/api/grafana/wp-funnel"),
+    ("get", "/api/grafana/guarantee-convergence"),
+    ("get", "/api/grafana/guarantee-convergence/detail"),
+    ("get", "/api/grafana/assurance-convergence"),
+    ("get", "/api/grafana/assurance-convergence/senders"),
+    ("get", "/api/grafana/da-stats"),
+    ("get", "/api/grafana/shard-latency"),
+    ("get", "/api/grafana/bundle-latency"),
+    ("get", "/api/grafana/segment-latency"),
+    ("get", "/api/grafana/preimage-latency"),
+    ("get", "/api/grafana/wp-funnel-timeseries"),
+    ("get", "/api/grafana/bottlenecks-timeseries"),
+    ("get", "/api/grafana/event-types"),
+    ("get", "/api/grafana/events"),
+    ("get", "/api/grafana/guarantee-discards"),
+    ("get", "/api/grafana/failure-rates"),
+    ("get", "/api/grafana/sync-timeline"),
+    ("get", "/api/grafana/connections-timeline"),
+    ("get", "/api/grafana/guarantees"),
+    ("get", "/api/grafana/guarantees/by-guarantor"),
+    ("get", "/api/grafana/wp-stats"),
+    ("get", "/api/grafana/validators/cores"),
+    ("get", "/api/grafana/network-health"),
+    ("get", "/api/grafana/wp-active"),
+    ("get", "/api/grafana/wp/{wp_hash}"),
+    ("post", "/api/grafana/wp/batch"),
+    ("get", "/api/grafana/blocks/summary"),
+    ("get", "/api/grafana/cores/{core_id}/metrics"),
+    ("get", "/api/grafana/cores/{core_id}/validators"),
+    ("get", "/api/grafana/validator-profiling"),
+    ("get", "/api/grafana/validator-profiling-timeseries"),
+    ("get", "/api/grafana/execution"),
+    ("get", "/api/grafana/onchain/cores"),
+    ("get", "/api/grafana/onchain/cores/timeseries"),
+    ("get", "/api/grafana/onchain/cores/{core_id}"),
+    ("get", "/api/grafana/onchain/services"),
+    ("get", "/api/grafana/onchain/services/timeseries"),
+    ("get", "/api/grafana/onchain/services/{service_id}"),
+    ("get", "/api/grafana/onchain/validators"),
+    ("get", "/api/grafana/onchain/validators/timeseries"),
+    ("get", "/api/grafana/onchain/validators/{validator_idx}"),
+];
+
+fn documented_routes(spec: &Value) -> BTreeSet<(String, String)> {
+    spec["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(path, operations)| {
+            operations
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(move |method| (method.clone(), path.clone()))
+        })
+        .collect()
+}
+
+fn owned_routes(routes: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+    routes
+        .iter()
+        .map(|(method, path)| (method.to_string(), path.to_string()))
+        .collect()
+}
+
+/// Dashboards and API clients are built from the published spec, so it must
+/// describe exactly the Grafana routes the server serves, with their methods.
+#[tokio::test]
+async fn test_openapi_documents_grafana_routes() {
+    let (server, _, _, _) = setup_test_api().await;
+
+    let spec = get_json(&server, "/api/docs/openapi.json").await;
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert_eq!(documented_routes(&spec), owned_routes(GRAFANA_ROUTES));
+}
+
 // --- JAM RPC endpoints (no RPC configured → 503) ---
 
 #[tokio::test]
@@ -683,7 +1075,7 @@ async fn test_node_event_count_reconnect_cycle() {
     assert_eq!(get_json(&server, &node_path).await["event_count"], 4);
 
     drop(node);
-    telemetry_server.wait_for_connections(0).await;
+    common::wait_for_connections(&telemetry_server, 0).await;
     common::flush_and_wait(&telemetry_server).await;
     let disconnected = get_json(&server, &node_path).await;
     assert_eq!(disconnected["is_connected"], false);
